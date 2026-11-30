@@ -196,7 +196,9 @@ def prune_npm_install(skills: set[str], home: Path, managed_roots: list[Path]) -
     return removed
 
 
-def _prune_managed(target_dir: Path, wanted: dict[str, Path], managed_roots: list[Path], follows_symlinks: bool) -> None:
+def _prune_managed(
+    target_dir: Path, wanted: dict[str, Path], managed_roots: list[Path], follows_symlinks: bool
+) -> None:
     """Remove our own entries whose skill disappeared from the sources or was disabled."""
     for entry in target_dir.iterdir():
         if entry.name in wanted:
@@ -303,9 +305,12 @@ def skills_clone_path(odev) -> Path:
     return odev.config.paths.repositories / SKILLS_REPO
 
 
-def _refresh_repository(odev, config):
+def _refresh_repository(odev, config, refresh: bool = True):
     """Clone the skills repository, or pull it when it has not been refreshed recently.
 
+    :param refresh: Whether a clone already there may be pulled. A headless run passes `False`: its
+        output is read by a program, which must get the agent's answer only, without waiting
+        for git or reading its logs. The next interactive run does the refresh.
     :return: A :class:`GitConnector` to the local clone.
     """
     from odev.common.connectors.git import GitConnector  # noqa: PLC0415
@@ -315,7 +320,7 @@ def _refresh_repository(odev, config):
     if not git.exists:
         git.clone()
         config.skills.date = datetime.now()
-    elif config.skills.is_refresh_needed():
+    elif refresh and config.skills.is_refresh_needed():
         git.fetch(detached=False)
         git.pull(force=True)
         config.skills.date = datetime.now()
@@ -323,7 +328,7 @@ def _refresh_repository(odev, config):
     return git
 
 
-def ensure_skills(odev, config, required: list[str], version: str | None = None) -> None:
+def ensure_skills(odev, config, required: list[str], version: str | None = None, refresh: bool = True) -> None:
     """Install the skills a command needs into the supported agents, from git and the Odoo source.
 
     The requested skills are taken from the PS repository, cloned and pulled here rather than from
@@ -337,9 +342,10 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None)
     :param config: The odev configuration.
     :param required: Declared names of the skills the command needs from the PS repository.
     :param version: The Odoo version the agent runs against, whose source skills to add, if any.
+    :param refresh: Whether the skills repository may be pulled (see :func:`_refresh_repository`).
     """
     try:
-        git = _refresh_repository(odev, config)
+        git = _refresh_repository(odev, config, refresh=refresh)
 
         disabled = set(config.skills.disabled)
         wanted = set(required)
@@ -354,4 +360,3 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None)
         install_skills(skills, Path.home(), [git.path / "skills", odev.home_path / "worktrees"])
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not install the {SKILLS_REPO!r} skills: {e}")
-

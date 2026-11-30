@@ -24,8 +24,9 @@ import pytest
 from odev.plugins.odev_plugin_ai.common.skills import (
     MANAGED_MARKER,
     NPM_LOCK,
-    SKILLS_REPO,
     SKILL_TARGETS,
+    SKILLS_REPO,
+    _refresh_repository,
     _skills_in,
     install_skills,
     prune_npm_install,
@@ -276,3 +277,39 @@ def test_foreign_link_survives_pruning(pruned: SimpleNamespace) -> None:
 def test_agy_user_copy_survives_pruning(pruned: SimpleNamespace) -> None:
     """Pruning never touches an unmarked copy the user owns in a copy-only agent."""
     assert (pruned.agy_dir / "mine" / "SKILL.md").exists()
+
+
+@pytest.fixture
+def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """A cloned skills repository whose refresh is due, recording the git calls."""
+    calls: list[str] = []
+
+    class FakeGit:
+        exists = True
+
+        def __init__(self, *_args) -> None:
+            pass
+
+        def fetch(self, **_kwargs) -> None:
+            calls.append("fetch")
+
+        def pull(self, **_kwargs) -> None:
+            calls.append("pull")
+
+    monkeypatch.setattr("odev.common.connectors.git.GitConnector", FakeGit)
+    config = SimpleNamespace(skills=SimpleNamespace(date=None, is_refresh_needed=lambda: True))
+    odev = SimpleNamespace(config=SimpleNamespace(paths=SimpleNamespace(repositories=Path("/nowhere"))))
+    return SimpleNamespace(calls=calls, config=config, odev=odev)
+
+
+def test_due_refresh_pulls(skills_git: SimpleNamespace) -> None:
+    _refresh_repository(skills_git.odev, skills_git.config)
+    assert skills_git.calls == ["fetch", "pull"]
+    assert skills_git.config.skills.date is not None
+
+
+def test_headless_run_does_not_pull(skills_git: SimpleNamespace) -> None:
+    """A headless run reads the clone as it is: no git wait, no git logs in its output."""
+    _refresh_repository(skills_git.odev, skills_git.config, refresh=False)
+    assert skills_git.calls == []
+    assert skills_git.config.skills.date is None
