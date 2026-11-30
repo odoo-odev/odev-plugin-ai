@@ -28,6 +28,8 @@ from odev.plugins.odev_plugin_ai.common.skills import (
     SKILLS_REPO,
     _refresh_repository,
     _skills_in,
+    ensure_skills,
+    extra_skill_repositories,
     install_skills,
     prune_npm_install,
 )
@@ -279,6 +281,30 @@ def test_agy_user_copy_survives_pruning(pruned: SimpleNamespace) -> None:
     assert (pruned.agy_dir / "mine" / "SKILL.md").exists()
 
 
+# --- Extra skill repositories ----------------------------------------------------------------
+
+
+def _config(repositories: list[str]) -> SimpleNamespace:
+    """A stand-in config exposing just `skills.repositories`, as the helper reads it."""
+    return SimpleNamespace(skills=SimpleNamespace(repositories=repositories))
+
+
+def test_extra_repositories_are_returned() -> None:
+    """Well-formed `organization/name` entries are returned in order."""
+    assert extra_skill_repositories(_config(["my-org/skills", "other/more"])) == ["my-org/skills", "other/more"]
+
+
+def test_builtin_repository_is_dropped() -> None:
+    """The built-in PS repository is never returned: it is installed unconditionally anyway."""
+    assert extra_skill_repositories(_config([SKILLS_REPO, "my-org/skills"])) == ["my-org/skills"]
+
+
+def test_malformed_repositories_are_ignored() -> None:
+    """Entries not shaped like `organization/name` are skipped rather than failing a run."""
+    repos = ["not-a-repo", "a/b/c", "/x", "x/", "ok/one"]
+    assert extra_skill_repositories(_config(repos)) == ["ok/one"]
+
+
 @pytest.fixture
 def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """A cloned skills repository whose refresh is due, recording the git calls."""
@@ -286,6 +312,7 @@ def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     class FakeGit:
         exists = True
+        path = Path("/nowhere")
 
         def __init__(self, *_args) -> None:
             pass
@@ -297,22 +324,32 @@ def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             calls.append("pull")
 
     monkeypatch.setattr("odev.common.connectors.git.GitConnector", FakeGit)
-    config = SimpleNamespace(skills=SimpleNamespace(date=None, is_refresh_needed=lambda: True))
-    odev = SimpleNamespace(config=SimpleNamespace(paths=SimpleNamespace(repositories=Path("/nowhere"))))
+    monkeypatch.setattr("odev.plugins.odev_plugin_ai.common.skills.install_skills", lambda *a, **k: None)
+    config = SimpleNamespace(
+        skills=SimpleNamespace(date=None, is_refresh_needed=lambda: True, disabled=[], repositories=[])
+    )
+    odev = SimpleNamespace(
+        config=SimpleNamespace(paths=SimpleNamespace(repositories=Path("/nowhere"))), home_path=Path("/nowhere")
+    )
     return SimpleNamespace(calls=calls, config=config, odev=odev)
 
 
 def test_due_refresh_pulls(skills_git: SimpleNamespace) -> None:
-    _refresh_repository(skills_git.odev, skills_git.config)
+    ensure_skills(skills_git.odev, skills_git.config, [])
     assert skills_git.calls == ["fetch", "pull"]
     assert skills_git.config.skills.date is not None
 
 
 def test_headless_run_does_not_pull(skills_git: SimpleNamespace) -> None:
     """A headless run reads the clone as it is: no git wait, no git logs in its output."""
-    _refresh_repository(skills_git.odev, skills_git.config, refresh=False)
+    ensure_skills(skills_git.odev, skills_git.config, [], refresh=False)
     assert skills_git.calls == []
     assert skills_git.config.skills.date is None
+
+
+def test_no_pull_leaves_the_clone_alone(skills_git: SimpleNamespace) -> None:
+    _refresh_repository(skills_git.odev, SKILLS_REPO, pull=False)
+    assert skills_git.calls == []
 
 
 def _version_command(monkeypatch: pytest.MonkeyPatch, cwd_version: str | None) -> SimpleNamespace:
