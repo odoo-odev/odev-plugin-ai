@@ -292,33 +292,58 @@ def install_skills(skills: dict[str, Path], home: Path, managed_roots: list[Path
                 _install_copy(name, path, target_dir)
 
 
-def skills_clone_path(odev) -> Path:
-    """Local path of the PS skills clone.
+def skills_clone_path(odev, repo: str = SKILLS_REPO) -> Path:
+    """Local path of a skills repository clone.
 
     It sits under the odev repositories directory, next to the Odoo repositories and following the
     same `<organization>/<repository>` layout, which is also where :class:`GitConnector` clones it
     by default. The agent sandbox mounts this directory so the skill symlinks pointing into it
     resolve from inside it.
+
+    Defaults to the built-in PS repository; pass one of :func:`extra_skill_repositories` to get the
+    clone path of a user-configured one.
     """
-    return odev.config.paths.repositories / SKILLS_REPO
+    return odev.config.paths.repositories / repo
 
 
-def _refresh_repository(odev, config):
-    """Clone the skills repository, or pull it when it has not been refreshed recently.
+def extra_skill_repositories(config) -> list[str]:
+    """Return the user-configured extra skill repositories, as validated ``organization/name``.
+
+    The built-in PS repository is dropped if listed - it is always installed anyway - and entries
+    not shaped like ``organization/name`` are skipped with a warning rather than failing a run.
+    """
+    repos: list[str] = []
+
+    for repo in config.skills.repositories:
+        if repo == SKILLS_REPO:
+            continue  # the built-in repository, installed unconditionally
+
+        if repo.count("/") != 1 or not all(repo.split("/")):
+            logger.warning(f"Ignoring invalid skills repository {repo!r}: expected 'organization/name'.")
+            continue
+
+        repos.append(repo)
+
+    return repos
+
+
+def _refresh_repository(odev, repo: str, pull: bool):
+    """Clone a skills repository, or pull it when `pull` is set and the clone already exists.
+
+    Whether a pull is due is decided once by the caller and shared across repositories, so every
+    skill clone is refreshed together on the same daily schedule.
 
     :return: A :class:`GitConnector` to the local clone.
     """
     from odev.common.connectors.git import GitConnector  # noqa: PLC0415
 
-    git = GitConnector(SKILLS_REPO, skills_clone_path(odev))
+    git = GitConnector(repo, skills_clone_path(odev, repo))
 
     if not git.exists:
         git.clone()
-        config.skills.date = datetime.now()
-    elif config.skills.is_refresh_needed():
+    elif pull:
         git.fetch(detached=False)
         git.pull(force=True)
-        config.skills.date = datetime.now()
 
     return git
 
@@ -327,11 +352,12 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None)
     """Install the skills a command needs into the supported agents, from git and the Odoo source.
 
     The requested skills are taken from the PS repository, cloned and pulled here rather than from
-    npm. The skills shipped with the Odoo source of `version` are added on top, so an agent working
-    on a checkout gets that version's own guidelines next to the shared ones.
+    npm. Every skill of the extra repositories configured in `skills.repositories` is added on top,
+    as are the skills shipped with the Odoo source of `version`, so an agent working on a checkout
+    gets that version's own guidelines next to the shared and user-provided ones.
 
     Failures are logged and swallowed: a missing network or SSH key must never prevent an AI agent
-    from starting.
+    from starting. One bad extra repository does not hold back the others or the built-in skills.
 
     :param odev: The odev framework instance.
     :param config: The odev configuration.
@@ -339,19 +365,39 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None)
     :param version: The Odoo version the agent runs against, whose source skills to add, if any.
     """
     try:
-        git = _refresh_repository(odev, config)
-
+        # Decided once: all skill clones share a single daily refresh schedule and date.
+        pull = config.skills.is_refresh_needed()
         disabled = set(config.skills.disabled)
         wanted = set(required)
 
+        git = _refresh_repository(odev, SKILLS_REPO, pull)
+
         skills = {name: path for name, path in _skills_in(git.path / "skills", disabled).items() if name in wanted}
+
+        # Every skill of a user-configured repository is installed, not only the required ones:
+        # a repository is added here precisely to bring its own skills in.
+        for repo in extra_skill_repositories(config):
+            try:
+                extra = _refresh_repository(odev, repo, pull)
+            except Exception as e:  # noqa: BLE001 - a broken extra repo must not sink the others
+                logger.warning(f"Could not install skills from {repo!r}: {e}")
+                continue
+
+            skills.update(_skills_in(extra.path / "skills", disabled))
 
         if version and (version_root := _version_skills_root(odev, version)):
             skills.update(_skills_in(version_root, disabled))
 
-        # The worktrees root is always a managed root, not only when a version is given: a run
-        # without one must still prune the version skills a previous '-V' run linked in.
-        install_skills(skills, Path.home(), [git.path / "skills", odev.home_path / "worktrees"])
+        if pull:
+            config.skills.date = datetime.now()
+
+        # Managed roots are every directory our skill links may point into, always listed in full
+        # rather than only for this run's repositories and version: every skill clone - the built-in
+        # one and the configured extras alike - sits directly under the repositories directory, and
+        # the version skills under the worktrees one. Listing both unconditionally lets a skill a
+        # previous run linked in be pruned once it is no longer wanted here - a repository dropped
+        # from the config, a skill disabled, or a '-V' no longer passed.
+        install_skills(skills, Path.home(), [odev.config.paths.repositories, odev.home_path / "worktrees"])
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not install the {SKILLS_REPO!r} skills: {e}")
 
