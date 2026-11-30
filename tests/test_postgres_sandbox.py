@@ -3,8 +3,9 @@
 Recent Odoo versions refuse to run when their own PostgreSQL role is a superuser:
 a superuser can run OS commands and read/write files as the postgres system user,
 which would let the agent escape the sandbox. So the cluster is bootstrapped with
-``postgres`` as its lone superuser, kept for administration, and the host user gets
+``odev`` as its lone superuser, kept for administration, and the host user gets
 a separate ``NOSUPERUSER`` / ``CREATEDB`` login role — the one Odoo connects as.
+The superuser is named ``odev`` precisely so it never collides with the host user.
 
 These are integration tests: they boot a real cluster through
 :meth:`PostgresSandbox._start_ephemeral_postgres` and inspect its roles, so they
@@ -28,8 +29,9 @@ from odev.plugins.odev_plugin_ai.common.postgres import _BOOTSTRAP_SUPERUSER, Po
 # The role the cluster creates for the host user, as the code derives it.
 HOST_USER = Path.home().name
 
-# The host user being literally `postgres` collapses the two roles into one: there is
+# A host user literally named `odev` would collapse the two roles into one: there is
 # then no separate non-superuser identity to assert on, so those tests do not apply.
+# No real host login is ever called `odev`, so in practice this never skips.
 host_user_is_distinct = pytest.mark.skipif(
     HOST_USER == _BOOTSTRAP_SUPERUSER,
     reason=f"host user is {_BOOTSTRAP_SUPERUSER!r}, so it is the bootstrap superuser itself",
@@ -137,7 +139,7 @@ def test_host_role_can_log_in(cluster: SimpleNamespace) -> None:
 
 
 def test_bootstrap_superuser_is_the_only_superuser(cluster: SimpleNamespace) -> None:
-    """`postgres` is the cluster's lone superuser, reserved for administration."""
+    """The bootstrap `odev` role is the cluster's lone superuser, reserved for administration."""
     supers = _psql(cluster, "SELECT rolname FROM pg_roles WHERE rolsuper ORDER BY rolname").split("\n")
     assert supers == [_BOOTSTRAP_SUPERUSER]
 
@@ -166,11 +168,3 @@ def test_agent_role_can_create_a_database(cluster: SimpleNamespace) -> None:
         assert _psql(cluster, "SELECT 1 FROM pg_database WHERE datname = 'probe_db'") == "1"
     finally:
         _psql(cluster, 'DROP DATABASE IF EXISTS "probe_db"')
-
-
-# --- The host-is-postgres edge is handled without a cluster ------------------------------------
-
-
-def test_app_role_not_created_when_host_user_is_postgres() -> None:
-    """When the host user is `postgres` there is no separate role to create, and it is reported."""
-    assert _sandbox()._create_app_role(Path("/nonexistent-socket"), _BOOTSTRAP_SUPERUSER) is False

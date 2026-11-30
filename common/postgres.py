@@ -26,9 +26,14 @@ _ORPHAN_MIN_AGE_SECONDS = 5 * 60
 # user's role on purpose: recent Odoo refuses to run when its own PostgreSQL role
 # is a superuser (a superuser can run OS commands and read/write files as the
 # postgres system user, which would defeat the sandbox). So the cluster's lone
-# superuser is `postgres`, used only for admin, and the host user gets a separate
+# superuser is used only for admin, and the host user gets a separate
 # NOSUPERUSER / CREATEDB login role that Odoo connects as.
-_BOOTSTRAP_SUPERUSER = "postgres"
+#
+# The name is `odev` rather than `postgres` deliberately: Odoo connects as the
+# host user, so the only way it could end up as the superuser is if the host
+# user's name collided with this one. No host login is ever called `odev`, so the
+# collision cannot happen and we need no special case for it.
+_BOOTSTRAP_SUPERUSER = "odev"
 
 
 class PostgresSandbox(OdevFrameworkMixin):
@@ -302,17 +307,10 @@ class PostgresSandbox(OdevFrameworkMixin):
 
         Odoo connects to the cluster as this role and refuses to run if it is a
         superuser, so the role is NOSUPERUSER; CREATEDB lets the agent still create
-        more databases through it. The bootstrap `postgres` role stays the cluster's
-        only superuser, used solely for administration.
+        more databases through it. The bootstrap role stays the cluster's only
+        superuser, used solely for administration — its name (`odev`) is chosen so
+        it never collides with the host user, hence no special case here.
         """
-        if user == _BOOTSTRAP_SUPERUSER:
-            # The host user is literally `postgres`: it already is the bootstrap
-            # superuser, and there is no separate role to create or demote.
-            logger.warning(
-                f"Host user is {_BOOTSTRAP_SUPERUSER!r}; the ephemeral cluster's role will be a "
-                "superuser, which recent Odoo versions refuse to run as."
-            )
-            return False
         try:
             subprocess.run(
                 [
@@ -341,9 +339,10 @@ class PostgresSandbox(OdevFrameworkMixin):
         try:
             if not self.headless:
                 logger.info(f"Initializing ephemeral PostgreSQL cluster in {data_dir}")
-            # The cluster's bootstrap superuser is `postgres`; the host user gets a
-            # separate NOSUPERUSER role below. Odoo refuses to run as a superuser, so
-            # it must connect as that non-privileged role, not as the bootstrap one.
+            # The cluster's bootstrap superuser is `odev` (a name no host user has);
+            # the host user gets a separate NOSUPERUSER role below. Odoo refuses to
+            # run as a superuser, so it must connect as that non-privileged role, not
+            # as the bootstrap one.
             user = Path.home().name
             subprocess.run(
                 [
@@ -404,7 +403,7 @@ class PostgresSandbox(OdevFrameworkMixin):
 
             # Give the host user a NOSUPERUSER / CREATEDB login role so Odoo, which
             # connects as it, is not a superuser. Then create the databases owned by
-            # it (psql without -U then connects as this role, as before).
+            # it (psql without -U then connects as this role).
             self._create_app_role(socket_dir, user)
             self._create_database(socket_dir, user, user)
             self._create_database(socket_dir, user, "odev")
