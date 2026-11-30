@@ -113,8 +113,17 @@ class BwrapSandbox(Sandbox):
                     cmd.extend(["--ro-bind-try", str(xauth_path), str(xauth_path)])
                     cmd.extend(["--setenv", "XAUTHORITY", str(xauth_path)])
 
-    def _add_system_binds(self, cmd: list[str], host_home: Path, sandbox_tmp: Path, cwd: str) -> None:
-        """Add standard system and network-related binds to the command."""
+    def _add_system_binds(
+        self, cmd: list[str], host_home: Path, sandbox_tmp: Path, cwd: str, odoo_filestore: Path | None = None
+    ) -> None:
+        """Add standard system and network-related binds to the command.
+
+        When ``odoo_filestore`` is set (a database was specified and approved), only
+        that single database's filestore is bound read-write; the rest of the Odoo
+        data_dir (other databases' filestores, ``sessions/``, ``addons/``) stays
+        ephemeral inside the playground. When it is ``None``, no host filestore is
+        exposed at all.
+        """
         chrome = Chrome(self.odev)
         chrome_exe = chrome.provision()
         chrome_guest_bin = None
@@ -233,9 +242,6 @@ class BwrapSandbox(Sandbox):
                 "--unshare-all",
                 "--share-net",
                 "--die-with-parent",
-                "--bind-try",
-                str(host_home / ".local/share/Odoo"),
-                str(host_home / ".local/share/Odoo"),
                 "--ro-bind-try",
                 str(host_home / ".local/share/claude"),
                 str(host_home / ".local/share/claude"),
@@ -244,6 +250,12 @@ class BwrapSandbox(Sandbox):
                 "/etc/passwd",
             ]
         )
+
+        # Only the approved database's filestore is exposed, and read-write so Odoo
+        # can still serve and store that database's attachments. Everything else
+        # under the Odoo data_dir stays ephemeral in the playground.
+        if odoo_filestore is not None:
+            cmd.extend(["--bind-try", str(odoo_filestore), str(odoo_filestore)])
 
     def _apply_final_bindings(  # noqa: PLR0913 - carries the full bind context, like its siblings
         self,
@@ -311,6 +323,11 @@ class BwrapSandbox(Sandbox):
         ]:
             (spec.playground / path_suffix).mkdir(parents=True, exist_ok=True)
 
+        # Pre-create the mount point for the approved database's filestore so the
+        # nested --bind-try target exists inside the playground.
+        if spec.odoo_filestore is not None:
+            (spec.playground / spec.odoo_filestore.relative_to(host_home)).mkdir(parents=True, exist_ok=True)
+
         cmd: list[str] = [
             "bwrap",
             "--dir",
@@ -352,7 +369,7 @@ class BwrapSandbox(Sandbox):
                     top_dirs.add(td)
 
         self._prepare_odev_config(spec.playground, host_home)
-        self._add_system_binds(cmd, host_home, spec.sandbox_tmp, spec.cwd)
+        self._add_system_binds(cmd, host_home, spec.sandbox_tmp, spec.cwd, spec.odoo_filestore)
 
         # Postgres socket exposure (proxy_dir is created and populated by PostgresSandbox)
         if spec.pg_process is not None:
