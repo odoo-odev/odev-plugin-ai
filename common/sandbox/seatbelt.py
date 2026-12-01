@@ -385,7 +385,9 @@ class SeatbeltSandbox(Sandbox):
         self._prepare_odev_config(spec.playground, host_home)
         self._prepare_agent_config(
             spec.playground,
-            [str(dst) for src, dst, _, _ in spec.final_binds if src != host_home],
+            # The working folders only (read-write, primary): trusting a folder also turns on
+            # its hooks and project settings, which the read-only references must not have.
+            [str(dst) for src, dst, _, primary in spec.final_binds if src != host_home and primary],
             host_home,
         )
 
