@@ -6,6 +6,8 @@ from pathlib import Path
 
 from odev.common.logging import logging
 
+from odev.plugins.odev_plugin_ai.common.mcp import McpSetup
+
 
 logger = logging.getLogger(__name__)
 
@@ -131,15 +133,18 @@ class BaseAgentHandler:
         """Build the command line for the agent."""
         raise NotImplementedError
 
-    def get_mcp_config_args(self, mcp_config_path: str | None) -> list[str]:
-        """Return extra CLI args wiring up an MCP config file.
+    def prepare_mcp(self, mcp_dir: Path, servers: dict) -> McpSetup:
+        """Hand MCP ``servers`` (in the ``.mcp.json`` format, see `common.mcp`) to the agent.
 
-        Default: this agent CLI has no known MCP flag, so requested servers are
-        dropped with a warning instead of silently changing what the agent can do.
+        ``mcp_dir`` is a folder the agent reads at the same path inside the sandbox, where
+        the handler writes the file its CLI expects; the returned setup says how the CLI
+        finds it (arguments, environment, binds).
+
+        Default: this agent CLI has no known way to take servers, so they are dropped
+        with a warning instead of silently changing what the agent can do.
         """
-        if mcp_config_path:
-            logger.warning(f"The {self.cli!r} CLI does not support MCP servers; ignoring the ones configured for it.")
-        return []
+        logger.warning(f"The {self.cli!r} CLI does not support MCP servers; ignoring the ones configured for it.")
+        return McpSetup()
 
     def _guest_paths(self, all_candidate_paths: list[str]) -> list[str]:
         return all_candidate_paths

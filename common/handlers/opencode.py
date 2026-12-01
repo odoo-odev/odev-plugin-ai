@@ -1,4 +1,8 @@
+from pathlib import Path
+
 from odev.common.logging import logging
+
+from odev.plugins.odev_plugin_ai.common.mcp import McpSetup, to_opencode, write_json
 
 from .claude import ClaudeHandler
 
@@ -21,6 +25,11 @@ class OpenCodeHandler(ClaudeHandler):
         answering with a Claude session id would resume the wrong agent's conversation.
         """
         return
+
+    def prepare_mcp(self, mcp_dir: Path, servers: dict) -> McpSetup:
+        # A config file of its own, which opencode merges with the developer's.
+        path = write_json(mcp_dir / "opencode.json", to_opencode(servers))
+        return McpSetup(env={"OPENCODE_CONFIG": str(path)})
 
     def get_command(self, prompt, resume, all_candidate_paths, model, headless, yolo, mcp_server_names=()):  # noqa: PLR0913 - signature set by BaseAgentHandler
         opencode_bin = self.host_home / ".opencode/bin/opencode"

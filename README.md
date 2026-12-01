@@ -110,6 +110,29 @@ runs: they would otherwise shadow the git-managed ones and stay frozen at the ve
 copies themselves are kept in `~/.agents/skills`, so any local edit you made is still there — use `npx skills remove` to
 drop them for good. Skills you installed yourself and skills coming from another repository are never touched.
 
+## MCP servers
+
+MCP servers are configured per folder in `~/.config/odev/ai-mcp.json` (Odev Desk writes it from a project's settings),
+and handed to whichever agent runs in that folder or under it — Claude (`--mcp-config`), Copilot
+(`--additional-mcp-config`), opencode (`OPENCODE_CONFIG`) and Antigravity (a merged copy of its `mcp_config.json`, Linux
+only):
+
+```json
+{
+  "/home/me/odoo/repositories/my-project": {
+    "mcpServers": {
+      "odoo": { "command": "uvx", "args": ["odoo-mcp"], "env": { "ODOO_API_KEY": "${ODOO_API_KEY}" } },
+      "docs": { "type": "http", "url": "https://example.com/mcp" }
+    }
+  }
+}
+```
+
+A folder's servers also serve its sub-folders; on a name both have, the deeper folder's wins. A repository's own
+`.mcp.json` is never read: what the agent may start or reach is your choice, not that of a repository someone else wrote.
+`${VAR}` is replaced from your environment; the servers run inside the sandbox, so a token given that way is readable by
+the agent, like the one handed to `gh`.
+
 ## RTK (Rust Token Killer) Integration
 
 `odev` now automatically supports [RTK](https://github.com/rtk-ai/rtk) to compress terminal output and reduce LLM token

@@ -1,5 +1,4 @@
 import contextlib
-import json
 import os
 import shutil
 import subprocess
@@ -13,6 +12,7 @@ from odev.common.mixins.framework import OdevFrameworkMixin
 
 from .editor import PromptEditingAbortedError, edit_prompt
 from .handlers import get_agent_handler
+from .mcp import McpSetup, load_folder_servers
 from .postgres import PostgresSandbox
 from .sandbox import ExecutionSpec, get_sandbox
 from .skills import skills_clone_path
@@ -177,7 +177,9 @@ class AgentCLI(OdevFrameworkMixin):
         """Run the AI agent within the platform-appropriate sandbox.
 
         ``mcp_servers`` maps a server name to its stdio launch definition, exposing its
-        tools to the agent. Each definition carries its own environment: a stdio MCP
+        tools to the agent. The servers the developer configured for the main folder (see
+        `common.mcp`) come with them, a command's own winning on a name both have; only
+        the command's are allowed without the agent asking first. Each definition carries its own environment: a stdio MCP
         server inherits only an allowlist from the agent, so the sandbox secrets do not
         reach it.
 
@@ -217,17 +219,21 @@ class AgentCLI(OdevFrameworkMixin):
             final_binds = sandbox_data["binds"]
             active_venv_path = sandbox_data["active_venv_path"]
 
-            mcp_config_path = None
+            command_servers = tuple(mcp_servers or ())
+            project_folder = Path(sandbox_dirs[0]) if sandbox_dirs else Path.cwd()
+            mcp_servers = {**load_folder_servers(project_folder), **(mcp_servers or {})} or None
+
+            mcp_setup = McpSetup()
             if mcp_servers:
                 # A plain RO bind, same shape as every other directory in final_binds: no
                 # backend-specific remapping to reason about, unlike playground (overlaid
                 # onto $HOME on Linux only) or sandbox_tmp (remapped to /tmp on Linux only).
-                mcp_dir = playground / "mcp"
+                # Each handler writes there the file its CLI reads.
+                mcp_dir = (playground / "mcp").resolve()
                 mcp_dir.mkdir(parents=True, exist_ok=True)
-                mcp_config_file = mcp_dir / "mcp-config.json"
-                mcp_config_file.write_text(json.dumps({"mcpServers": mcp_servers}))
-                final_binds.append((mcp_dir.resolve(), mcp_dir.resolve(), True, False))
-                mcp_config_path = str(mcp_config_file.resolve())
+                mcp_setup = self.handler.prepare_mcp(mcp_dir, mcp_servers)
+                final_binds.append((mcp_dir, mcp_dir, True, False))
+                final_binds.extend(mcp_setup.binds)
 
             if not cwd:
                 # Prioritize the first directory in sandbox_dirs (the main project path)
@@ -257,17 +263,17 @@ class AgentCLI(OdevFrameworkMixin):
                 prompt = f"(Environment: {note})\n\n{prompt}"
 
             agent_cmd, agent_dirs, agent_files = self._get_agent_setup(
-                prompt, resume, all_candidate_paths, host_home, tuple(mcp_servers or ())
+                prompt, resume, all_candidate_paths, host_home, command_servers
             )
 
             if not agent_cmd:
                 return False
 
-            agent_cmd.extend(self.handler.get_mcp_config_args(mcp_config_path))
+            agent_cmd.extend(mcp_setup.args)
             agent_cmd.extend(system_prompt_args)
 
             sandbox_path = self._build_sandbox_path(active_venv_path, host_home)
-            env = self._build_env(host_home, sandbox_path, database)
+            env = {**self._build_env(host_home, sandbox_path, database), **mcp_setup.env}
             secrets = self._setup_github_token()
 
             # Set up ephemeral PG (or pass-through to host PG) before the agent runs
