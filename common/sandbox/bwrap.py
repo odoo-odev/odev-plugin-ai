@@ -364,7 +364,9 @@ class BwrapSandbox(Sandbox):
         self._apply_final_bindings(cmd, spec.agent_dirs, spec.agent_files, spec.final_binds, host_home, spec.playground)
         self._prepare_agent_config(
             spec.playground,
-            [str(dst) for src, dst, _, _ in spec.final_binds if src != host_home],
+            # The working folders only (read-write, primary): trusting a folder also turns on
+            # its hooks and project settings, which the read-only references must not have.
+            [str(dst) for src, dst, _, primary in spec.final_binds if src != host_home and primary],
             host_home,
         )
 
