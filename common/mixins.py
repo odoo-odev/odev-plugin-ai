@@ -546,19 +546,15 @@ class AICommandMixin:
             if OdoobinProcess.version_from_addons(target) is None:
                 return None
 
-            modules = [
-                p for p in target.iterdir() if p.is_dir() and OdoobinProcess.check_addon_path(p)
-            ]
+            modules = [p for p in target.iterdir() if p.is_dir() and OdoobinProcess.check_addon_path(p)]
             if not modules:
                 return None
 
-            for module in modules:
-                if any(py.name not in ignored for py in module.rglob("*.py")):
-                    return "sh"
-            return "saas"
+            has_python = any(py.name not in ignored for module in modules for py in module.rglob("*.py"))
         except OSError as e:
             logger.debug(f"Could not read a hosting from {target}: {e}")
             return None
+        return "sh" if has_python else "saas"
 
     def _resolve_sandbox_dirs(
         self, database_name: str | None = None, version: str | None = None, cwd: Path | None = None
@@ -670,7 +666,13 @@ class AICommandMixin:
         agent = self.get_ai_agent()
 
         agent.handler.ensure_skills_discoverable()
-        ensure_skills(self.odev, self.config, self.required_skills, version=skills_version)
+        ensure_skills(
+            self.odev,
+            self.config,
+            self.required_skills,
+            version=skills_version,
+            refresh=not getattr(self.args, "headless", False),
+        )
 
         return agent.run(
             prompt,
