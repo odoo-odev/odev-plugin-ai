@@ -359,9 +359,30 @@ class AgentCLI(OdevFrameworkMixin):
                 "host data. Use 'psql' to work directly with it."
             )
         else:
-            lines.append("No database access has been provided for this session.")
+            lines.append(
+                "You have been granted access to a private, isolated filesystem sandbox and an empty, "
+                "ephemeral PostgreSQL cluster. Use 'psql' to work directly with it."
+            )
+
+        lines.append(self._tools_note())
 
         return "\n".join(lines)
+
+    @staticmethod
+    def _tools_note() -> str:
+        """Return the tools the sandbox hands the agent that are not obvious from the box.
+
+        Said once, in the note every prompt opens with, rather than left for each command
+        that assembles a prompt to repeat: the tools live here, where every AI command can
+        reach them, so the explanation does too.
+        """
+        return (
+            "An Excalidraw board linked from the task is a live document, not a picture, and the prompt "
+            "cannot carry it. Export the one you need to a readable SVG - every label of the board stays "
+            "text you can read straight out of the markup - with `odev excalidraw-export <url> --path <dir>`, "
+            "then read the file it writes. A board the command reports as private cannot be exported from "
+            "here; carry on without it."
+        )
 
     def _resolve_resume(self, resume: str | None, cwd: str | None) -> str | None:
         """Turn a request to resume "latest" into the id of an actual session.
