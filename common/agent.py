@@ -21,6 +21,19 @@ from .skills import skills_clone_path
 logger = logging.getLogger(__name__)
 
 
+def odoo_filestore_path(host_home: Path, database: str | None) -> Path | None:
+    """Return the filestore the sandbox may expose, or ``None`` to expose none.
+
+    A filestore is granted only for an approved database (``database`` is set):
+    by the time the spec is built, a declined customer-data database has already
+    been reduced to ``None`` upstream (see ``_ensure_database_safety``). The path
+    is scoped to that one database, never the whole Odoo data_dir.
+    """
+    if not database:
+        return None
+    return host_home / ".local" / "share" / "Odoo" / "filestore" / database
+
+
 class AgentCLI(OdevFrameworkMixin):
     """An execution wrapper for CLI AI agents (claude, agy, copilot).
 
@@ -292,7 +305,7 @@ class AgentCLI(OdevFrameworkMixin):
             db_user=db_user,
             pg_process=pg_process,
             active_venv_path=active_venv_path,
-            odoo_filestore=host_home / ".local" / "share" / "Odoo",
+            odoo_filestore=odoo_filestore_path(host_home, database),
             primary_dirs=[Path(d) for d in sandbox_dirs],
             mcp_servers=mcp_servers,
         )
