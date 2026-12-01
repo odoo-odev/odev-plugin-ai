@@ -471,7 +471,9 @@ class Sandbox(OdevFrameworkMixin, ABC):
                     shutil.copy2(src, playground / gcn)
 
         trusted_paths = [str(host_home), "/knowledge", str(self.odev.home_path / "worktrees"), "/upgrade"]
-        trusted_paths.extend(d.split(":")[1] for d in all_candidate_paths if ":" in d)
+        # Plain paths: the former "src:dst" form is gone, and filtering on ":" trusted none of
+        # them, so the agent asked to trust the very folder it was started in at every run.
+        trusted_paths.extend(d for d in all_candidate_paths if d not in trusted_paths)
 
         if rel_dir := self.handler.get_agent_config_rel_path():
             is_persistent = rel_dir in persistent_dirs
