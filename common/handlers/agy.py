@@ -1,7 +1,11 @@
+import json
 import shutil
+import sys
 from pathlib import Path
 
 from odev.common.logging import logging
+
+from odev.plugins.odev_plugin_ai.common.mcp import McpSetup, is_remote, write_json
 
 from .base import BaseAgentHandler
 
@@ -103,3 +107,55 @@ class AgyHandler(BaseAgentHandler):
         for path in self._guest_paths(all_candidate_paths):
             cmd.extend(["--add-dir", path])
         return cmd
+
+    @staticmethod
+    def mcp_config(servers: dict, existing: dict | None = None) -> dict:
+        """Antigravity's ``mcp_config.json``: the developer's own servers, then the project's."""
+        existing = existing if isinstance(existing, dict) else {}
+        merged = dict(existing.get("mcpServers") or {})
+
+        for name, server in servers.items():
+            if is_remote(server):
+                converted = {"serverUrl": server["url"]}
+
+                if server.get("headers"):
+                    converted["headers"] = server["headers"]
+            else:
+                converted = {"command": server["command"], "args": server.get("args", [])}
+
+                if server.get("env"):
+                    converted["env"] = server["env"]
+
+            merged[name] = converted
+
+        return {**existing, "mcpServers": merged}
+
+    def prepare_mcp(self, mcp_dir: Path, servers: dict) -> McpSetup:
+        """Mount, over Antigravity's own server list, that list plus the project's servers.
+
+        Antigravity has no flag for extra servers: it reads ``~/.gemini/config/mcp_config.json``,
+        which is the developer's own file in the sandbox (``.gemini`` is persistent). Writing
+        the project's servers there would keep them for every later run; a merged copy
+        mounted over it lasts for this run only. bwrap can mount over a file, the macOS
+        sandbox cannot.
+        """
+        if sys.platform == "darwin":
+            logger.warning(
+                "Antigravity only reads its own MCP server list, which odev cannot swap on macOS: ignoring the project's."
+            )
+            return McpSetup()
+
+        host_file = self.host_home / ".gemini" / "config" / "mcp_config.json"
+
+        try:
+            existing = json.loads(host_file.read_text()) if host_file.is_file() else {}
+        except (OSError, ValueError) as e:
+            logger.warning(f"Could not read {host_file}, the project's MCP servers replace its own for this run: {e}")
+            existing = {}
+
+        if not host_file.exists():
+            # Something to mount over: the empty list Antigravity itself starts from.
+            write_json(host_file, {"mcpServers": {}})
+
+        path = write_json(mcp_dir / "antigravity.json", self.mcp_config(servers, existing))
+        return McpSetup(binds=[(path, host_file, True, False)])

@@ -4,6 +4,8 @@ from pathlib import Path
 
 from odev.common.logging import logging
 
+from odev.plugins.odev_plugin_ai.common.mcp import McpSetup, write_json
+
 from .base import BaseAgentHandler, which_agent
 
 
@@ -209,7 +211,11 @@ class ClaudeHandler(BaseAgentHandler):
             cmd.extend(["--add-dir", path])
         return cmd
 
-    def get_mcp_config_args(self, mcp_config_path: str | None) -> list[str]:
-        if not mcp_config_path:
-            return []
-        return ["--mcp-config", mcp_config_path]
+    @staticmethod
+    def mcp_config(servers: dict) -> dict:
+        """Claude Code's ``--mcp-config`` file: the project format itself."""
+        return {"mcpServers": servers}
+
+    def prepare_mcp(self, mcp_dir: Path, servers: dict) -> McpSetup:
+        path = write_json(mcp_dir / "claude.json", self.mcp_config(servers))
+        return McpSetup(args=["--mcp-config", str(path)])
