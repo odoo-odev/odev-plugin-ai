@@ -2,7 +2,7 @@ from pathlib import Path
 
 from odev.common.logging import logging
 
-from odev.plugins.odev_plugin_ai.common.mcp import McpSetup, to_opencode, write_json
+from odev.plugins.odev_plugin_ai.common.mcp import McpSetup, is_remote, write_json
 
 from .claude import ClaudeHandler
 
@@ -26,9 +26,28 @@ class OpenCodeHandler(ClaudeHandler):
         """
         return
 
+    @staticmethod
+    def mcp_config(servers: dict) -> dict:
+        """An opencode config file holding only the servers, merged by opencode with its own."""
+        converted = {}
+
+        for name, server in servers.items():
+            if is_remote(server):
+                converted[name] = {"type": "remote", "url": server["url"], "headers": server.get("headers", {})}
+            else:
+                converted[name] = {
+                    "type": "local",
+                    "command": [server["command"], *server.get("args", [])],
+                    "environment": server.get("env", {}),
+                }
+
+            converted[name]["enabled"] = True
+
+        return {"$schema": "https://opencode.ai/config.json", "mcp": converted}
+
     def prepare_mcp(self, mcp_dir: Path, servers: dict) -> McpSetup:
         # A config file of its own, which opencode merges with the developer's.
-        path = write_json(mcp_dir / "opencode.json", to_opencode(servers))
+        path = write_json(mcp_dir / "opencode.json", self.mcp_config(servers))
         return McpSetup(env={"OPENCODE_CONFIG": str(path)})
 
     def get_command(self, prompt, resume, all_candidate_paths, model, headless, yolo, mcp_server_names=()):  # noqa: PLR0913 - signature set by BaseAgentHandler

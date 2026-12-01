@@ -10,10 +10,11 @@ Only that file is read, never a repository's own ``.mcp.json``: what the agent m
 or reach is the developer's choice, not that of a repository someone else wrote. The file
 is outside the sandbox, which never mounts it.
 
-Each agent CLI reads its servers in its own format and place: the functions here translate
-them, the agent handlers decide where they go. ``${VAR}`` and ``${VAR:-default}`` are
-replaced from odev's environment, as the sandbox does not have the developer's variables:
-a token given that way is readable by the agent, like the one handed to ``gh``.
+Each agent CLI reads its servers in its own format and place: its handler translates them
+and decides where they go (``prepare_mcp``); this module only holds what they share.
+``${VAR}`` and ``${VAR:-default}`` are replaced from odev's environment, as the sandbox
+does not have the developer's variables: a token given that way is readable by the
+agent, like the one handed to ``gh``.
 """
 
 import json
@@ -113,76 +114,6 @@ def load_folder_servers(folder: Path | str | None, path: Path = SERVERS_FILE) ->
 def is_remote(server: dict) -> bool:
     """Whether ``server`` is reached over HTTP rather than started as a local command."""
     return bool(server.get("url")) or server.get("type") in ("http", "sse")
-
-
-def to_claude(servers: dict) -> dict:
-    """Claude Code's ``--mcp-config`` file: the project format itself."""
-    return {"mcpServers": servers}
-
-
-def to_copilot(servers: dict) -> dict:
-    """GitHub Copilot CLI's ``--additional-mcp-config`` file, every tool of a server allowed."""
-    converted = {}
-
-    for name, server in servers.items():
-        if is_remote(server):
-            converted[name] = {
-                "type": "sse" if server.get("type") == "sse" else "http",
-                "url": server["url"],
-                "headers": server.get("headers", {}),
-                "tools": ["*"],
-            }
-        else:
-            converted[name] = {
-                "type": "local",
-                "command": server["command"],
-                "args": server.get("args", []),
-                "env": server.get("env", {}),
-                "tools": ["*"],
-            }
-
-    return {"mcpServers": converted}
-
-
-def to_opencode(servers: dict) -> dict:
-    """An opencode config file holding only the servers, merged by opencode with its own."""
-    converted = {}
-
-    for name, server in servers.items():
-        if is_remote(server):
-            converted[name] = {"type": "remote", "url": server["url"], "headers": server.get("headers", {})}
-        else:
-            converted[name] = {
-                "type": "local",
-                "command": [server["command"], *server.get("args", [])],
-                "environment": server.get("env", {}),
-            }
-
-        converted[name]["enabled"] = True
-
-    return {"$schema": "https://opencode.ai/config.json", "mcp": converted}
-
-
-def to_antigravity(servers: dict, existing: dict | None = None) -> dict:
-    """Antigravity's ``mcp_config.json``: the developer's own servers, then the project's."""
-    existing = existing if isinstance(existing, dict) else {}
-    merged = dict(existing.get("mcpServers") or {})
-
-    for name, server in servers.items():
-        if is_remote(server):
-            converted = {"serverUrl": server["url"]}
-
-            if server.get("headers"):
-                converted["headers"] = server["headers"]
-        else:
-            converted = {"command": server["command"], "args": server.get("args", [])}
-
-            if server.get("env"):
-                converted["env"] = server["env"]
-
-        merged[name] = converted
-
-    return {**existing, "mcpServers": merged}
 
 
 def write_json(path: Path, data: dict) -> Path:

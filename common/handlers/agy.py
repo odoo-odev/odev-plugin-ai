@@ -5,7 +5,7 @@ from pathlib import Path
 
 from odev.common.logging import logging
 
-from odev.plugins.odev_plugin_ai.common.mcp import McpSetup, to_antigravity, write_json
+from odev.plugins.odev_plugin_ai.common.mcp import McpSetup, is_remote, write_json
 
 from .base import BaseAgentHandler
 
@@ -108,6 +108,28 @@ class AgyHandler(BaseAgentHandler):
             cmd.extend(["--add-dir", path])
         return cmd
 
+    @staticmethod
+    def mcp_config(servers: dict, existing: dict | None = None) -> dict:
+        """Antigravity's ``mcp_config.json``: the developer's own servers, then the project's."""
+        existing = existing if isinstance(existing, dict) else {}
+        merged = dict(existing.get("mcpServers") or {})
+
+        for name, server in servers.items():
+            if is_remote(server):
+                converted = {"serverUrl": server["url"]}
+
+                if server.get("headers"):
+                    converted["headers"] = server["headers"]
+            else:
+                converted = {"command": server["command"], "args": server.get("args", [])}
+
+                if server.get("env"):
+                    converted["env"] = server["env"]
+
+            merged[name] = converted
+
+        return {**existing, "mcpServers": merged}
+
     def prepare_mcp(self, mcp_dir: Path, servers: dict) -> McpSetup:
         """Mount, over Antigravity's own server list, that list plus the project's servers.
 
@@ -135,5 +157,5 @@ class AgyHandler(BaseAgentHandler):
             # Something to mount over: the empty list Antigravity itself starts from.
             write_json(host_file, {"mcpServers": {}})
 
-        path = write_json(mcp_dir / "antigravity.json", to_antigravity(servers, existing))
+        path = write_json(mcp_dir / "antigravity.json", self.mcp_config(servers, existing))
         return McpSetup(binds=[(path, host_file, True, False)])

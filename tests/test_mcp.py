@@ -1,16 +1,14 @@
-"""Per-folder MCP servers (`~/.config/odev/ai-mcp.json`) and their translation for each agent CLI."""
+"""Per-folder MCP servers (`~/.config/odev/ai-mcp.json`) and their translation by each agent handler."""
 
 import json
 
 import pytest
 
-from odev.plugins.odev_plugin_ai.common.mcp import (
-    load_folder_servers,
-    to_antigravity,
-    to_claude,
-    to_copilot,
-    to_opencode,
-)
+from odev.plugins.odev_plugin_ai.common.handlers.agy import AgyHandler
+from odev.plugins.odev_plugin_ai.common.handlers.claude import ClaudeHandler
+from odev.plugins.odev_plugin_ai.common.handlers.copilot import CopilotHandler
+from odev.plugins.odev_plugin_ai.common.handlers.opencode import OpenCodeHandler
+from odev.plugins.odev_plugin_ai.common.mcp import load_folder_servers
 
 
 LOCAL = {"command": "uvx", "args": ["odoo-mcp", "--db", "${DB:-demo}"], "env": {"TOKEN": "${MCP_TOKEN}"}}
@@ -79,11 +77,11 @@ def test_variables_are_expanded(config):
 
 def test_claude_keeps_the_project_format(config):
     servers = load(config)
-    assert to_claude(servers) == {"mcpServers": servers}
+    assert ClaudeHandler.mcp_config(servers) == {"mcpServers": servers}
 
 
 def test_copilot_format(config):
-    converted = to_copilot(load(config))["mcpServers"]
+    converted = CopilotHandler.mcp_config(load(config))["mcpServers"]
     assert converted["odoo"] == {
         "type": "local",
         "command": "uvx",
@@ -96,7 +94,7 @@ def test_copilot_format(config):
 
 
 def test_opencode_format(config):
-    converted = to_opencode(load(config))["mcp"]
+    converted = OpenCodeHandler.mcp_config(load(config))["mcp"]
     assert converted["odoo"] == {
         "type": "local",
         "command": ["uvx", "odoo-mcp", "--db", "demo"],
@@ -108,7 +106,7 @@ def test_opencode_format(config):
 
 def test_antigravity_keeps_the_developer_servers(config):
     existing = {"mcpServers": {"mine": {"command": "my-mcp"}}, "other": 1}
-    merged = to_antigravity(load(config), existing)
+    merged = AgyHandler.mcp_config(load(config), existing)
     assert merged["other"] == 1
     assert merged["mcpServers"]["mine"] == {"command": "my-mcp"}
     assert merged["mcpServers"]["docs"] == {
