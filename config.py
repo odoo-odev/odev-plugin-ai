@@ -135,6 +135,23 @@ class SkillsSection(Section):
         self.set("disabled", ",".join(value))
 
     @property
+    def repositories(self) -> list[str]:
+        """Extra GitHub skill repositories to install from, each as ``organization/name``.
+
+        Cloned and refreshed next to the built-in PS skills repository, on the same schedule.
+        Unlike that one, from which only the skills a command declares it needs are taken, every
+        skill these ship is installed: you add a repository here precisely to get its skills.
+        Comma-separated, entries not shaped like ``organization/name`` are ignored.
+
+            odev config skills.repositories odoo-ps/my-extra-skills,my-org/more-skills
+        """
+        return [s.strip() for s in self.get("repositories", "").split(",") if s.strip()]
+
+    @repositories.setter
+    def repositories(self, value: list[str]):
+        self.set("repositories", ",".join(value))
+
+    @property
     def date(self) -> datetime:
         """Last time the installed skills were refreshed from their repository.
 

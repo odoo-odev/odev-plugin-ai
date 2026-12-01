@@ -27,6 +27,7 @@ from odev.plugins.odev_plugin_ai.common.skills import (
     SKILLS_REPO,
     SKILL_TARGETS,
     _skills_in,
+    extra_skill_repositories,
     install_skills,
     prune_npm_install,
 )
@@ -276,3 +277,27 @@ def test_foreign_link_survives_pruning(pruned: SimpleNamespace) -> None:
 def test_agy_user_copy_survives_pruning(pruned: SimpleNamespace) -> None:
     """Pruning never touches an unmarked copy the user owns in a copy-only agent."""
     assert (pruned.agy_dir / "mine" / "SKILL.md").exists()
+
+
+# --- Extra skill repositories ----------------------------------------------------------------
+
+
+def _config(repositories: list[str]) -> SimpleNamespace:
+    """A stand-in config exposing just `skills.repositories`, as the helper reads it."""
+    return SimpleNamespace(skills=SimpleNamespace(repositories=repositories))
+
+
+def test_extra_repositories_are_returned() -> None:
+    """Well-formed `organization/name` entries are returned in order."""
+    assert extra_skill_repositories(_config(["my-org/skills", "other/more"])) == ["my-org/skills", "other/more"]
+
+
+def test_builtin_repository_is_dropped() -> None:
+    """The built-in PS repository is never returned: it is installed unconditionally anyway."""
+    assert extra_skill_repositories(_config([SKILLS_REPO, "my-org/skills"])) == ["my-org/skills"]
+
+
+def test_malformed_repositories_are_ignored() -> None:
+    """Entries not shaped like `organization/name` are skipped rather than failing a run."""
+    repos = ["not-a-repo", "a/b/c", "/x", "x/", "ok/one"]
+    assert extra_skill_repositories(_config(repos)) == ["ok/one"]
