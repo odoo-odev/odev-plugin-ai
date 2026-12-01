@@ -346,7 +346,10 @@ class AgentCLI(OdevFrameworkMixin):
                 "host data. Use 'psql' to work directly with it."
             )
         else:
-            lines.append("No database access has been provided for this session.")
+            lines.append(
+                "You have been granted access to a private, isolated filesystem sandbox and an empty, "
+                "ephemeral PostgreSQL cluster. Use 'psql' to work directly with it."
+            )
 
         lines.append(self._tools_note())
 
