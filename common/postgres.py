@@ -89,7 +89,7 @@ class PostgresSandbox(OdevFrameworkMixin):
         scan_dirs: list[Path] = []
         if v := os.environ.get("TMPDIR"):
             scan_dirs.append(Path(v))
-        scan_dirs.extend([Path("/tmp"), Path(tempfile.gettempdir())])
+        scan_dirs.extend([Path("/tmp"), Path(tempfile.gettempdir())])  # noqa: S108 - where odev may have made its dirs
         return scan_dirs
 
     @staticmethod
@@ -132,10 +132,8 @@ class PostgresSandbox(OdevFrameworkMixin):
                 pid = int(pid_file.read_text().splitlines()[0].strip())
                 # postgres normally heads its own process group via -k.
                 # SIGTERM the group; SIGKILL on timeout.
-                try:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(os.getpgid(pid), signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    pass
                 for _ in range(25):
                     try:
                         os.kill(pid, 0)
@@ -143,10 +141,8 @@ class PostgresSandbox(OdevFrameworkMixin):
                         break
                     time.sleep(0.1)
                 else:
-                    try:
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
                         os.killpg(os.getpgid(pid), signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        pass
                 logger.debug(f"Reaped orphan postgres at {orphan} (pid {pid})")
             except (ValueError, OSError) as e:
                 logger.debug(f"Could not parse {pid_file}: {e}")
@@ -175,15 +171,13 @@ class PostgresSandbox(OdevFrameworkMixin):
         """Look up `name` under standard Linux PostgreSQL install layouts."""
         psql_path = shutil.which("psql")
         if psql_path:
-            try:
-                out = subprocess.check_output([psql_path, "--version"], text=True)
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                out = subprocess.check_output([psql_path, "--version"], text=True)  # noqa: S603 - psql found on PATH, no shell
                 match = re.search(r"\(PostgreSQL\)\s+(\d+)", out)
                 if match:
                     candidate = Path(f"/usr/lib/postgresql/{match.group(1)}/bin/{name}")
                     if candidate.exists():
                         return str(candidate)
-            except Exception:
-                pass
 
         base = Path("/usr/lib/postgresql")
         if not base.exists():
@@ -250,7 +244,7 @@ class PostgresSandbox(OdevFrameworkMixin):
         # Discover host socket directory
         candidates = [
             Path("/var/run/postgresql"),  # Linux package default
-            Path("/tmp"),  # Homebrew default on macOS
+            Path("/tmp"),  # noqa: S108 - Homebrew default on macOS
             Path("/private/tmp"),
         ]
         host_socket_dir = next((p for p in candidates if p.exists() and any(p.glob(".s.PGSQL.*"))), None)
@@ -272,7 +266,7 @@ class PostgresSandbox(OdevFrameworkMixin):
         database before cloning. If not, the cluster is left empty so the AI
         agent can initialize the database itself via its Odoo skill.
         """
-        from odev.common.databases.local import LocalDatabase
+        from odev.common.databases.local import LocalDatabase  # noqa: PLC0415
 
         db = LocalDatabase(database)
         if not db.exists:
@@ -286,7 +280,7 @@ class PostgresSandbox(OdevFrameworkMixin):
         logger.info(f"Cloning host database {database!r} into ephemeral cluster...")
         self._create_database(ephemeral_socket_dir, user, database)
         try:
-            p1 = subprocess.Popen(
+            p1 = subprocess.Popen(  # noqa: S603 - argv of PostgreSQL binaries, no shell
                 [
                     self._get_pg_bin("pg_dump"),
                     "-h",
@@ -299,7 +293,7 @@ class PostgresSandbox(OdevFrameworkMixin):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
             )
-            p2 = subprocess.Popen(
+            p2 = subprocess.Popen(  # noqa: S603 - argv of PostgreSQL binaries, no shell
                 [self._get_pg_bin("psql"), "-h", str(ephemeral_socket_dir), "-p", "5432", "-U", user, "-d", database],
                 stdin=p1.stdout,
                 stdout=subprocess.DEVNULL,
@@ -312,17 +306,17 @@ class PostgresSandbox(OdevFrameworkMixin):
                 logger.warning(f"Failed to restore {database!r} into ephemeral cluster: {stderr.decode().strip()}")
                 return False
 
-            logger.info(f"Database {database!r} successfully cloned.")
-            return True
-
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - a failed clone leaves the agent an empty database to initialize
             logger.debug(f"Failed to clone host database {database!r}: {e}")
             return False
+        else:
+            logger.info(f"Database {database!r} successfully cloned.")
+            return True
 
     def _create_database(self, socket_dir: Path, user: str, database: str) -> bool:
         """Create a database in the ephemeral cluster."""
         try:
-            subprocess.run(
+            subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
                 [
                     self._get_pg_bin("psql"),
                     "-h",
@@ -339,10 +333,11 @@ class PostgresSandbox(OdevFrameworkMixin):
                 check=True,
                 capture_output=True,
             )
-            return True
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - reported, the caller carries on without it
             logger.warning(f"Database {database!r} creation failed: {e}")
             return False
+        else:
+            return True
 
     def _create_app_role(self, socket_dir: Path, user: str) -> bool:
         """Create the host user's login role, deliberately without superuser.
@@ -354,7 +349,7 @@ class PostgresSandbox(OdevFrameworkMixin):
         it never collides with the host user, hence no special case here.
         """
         try:
-            subprocess.run(
+            subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
                 [
                     self._get_pg_bin("psql"),
                     "-h",
@@ -371,10 +366,11 @@ class PostgresSandbox(OdevFrameworkMixin):
                 check=True,
                 capture_output=True,
             )
-            return True
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - reported, the caller carries on without it
             logger.warning(f"Could not create login role {user!r}: {e}")
             return False
+        else:
+            return True
 
     def _start_ephemeral_postgres(self, socket_dir: Path, data_dir: Path) -> subprocess.Popen | None:
         """Initialize and start an ephemeral PostgreSQL cluster."""
@@ -386,7 +382,7 @@ class PostgresSandbox(OdevFrameworkMixin):
             # run as a superuser, so it must connect as that non-privileged role, not
             # as the bootstrap one.
             user = Path.home().name
-            subprocess.run(
+            subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
                 [
                     self._get_pg_bin("initdb"),
                     "-D",
@@ -407,7 +403,7 @@ class PostgresSandbox(OdevFrameworkMixin):
             # process group leader so we can kill the whole tree on cleanup
             # via os.killpg() (postgres forks worker backends that survive a
             # plain SIGTERM to the leader otherwise).
-            process = subprocess.Popen(
+            process = subprocess.Popen(  # noqa: S603 - argv of PostgreSQL binaries, no shell
                 [
                     self._get_pg_bin("postgres"),
                     "-D",
@@ -450,9 +446,10 @@ class PostgresSandbox(OdevFrameworkMixin):
             self._create_database(socket_dir, user, user)
             self._create_database(socket_dir, user, "odev")
 
+        except Exception as e:  # noqa: BLE001 - the agent then runs without an ephemeral cluster
+            logger.error(f"Failed to start ephemeral PostgreSQL: {e}")
+            return None
+        else:
             if not self.headless:
                 logger.info("Ephemeral PostgreSQL cluster is ready")
             return process
-        except Exception as e:
-            logger.error(f"Failed to start ephemeral PostgreSQL: {e}")
-            return None
