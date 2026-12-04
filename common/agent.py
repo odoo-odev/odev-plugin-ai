@@ -1,5 +1,6 @@
 import contextlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -447,11 +448,23 @@ class AgentCLI(OdevFrameworkMixin):
         return [("GITHUB_TOKEN", token), ("GH_TOKEN", token)] if token else []
 
     @staticmethod
-    def _github_token_rejected(token: str) -> bool:
-        """Whether GitHub refuses the token (expired or revoked).
+    def _github_token_malformed(token: str) -> bool:
+        """Whether the token cannot be a GitHub token at all.
 
-        Only a 401 counts: offline, or with GitHub down, the token is kept.
+        An HTTP header only carries visible ASCII: a token with a space, a line break or a
+        terminal escape code (a pasted log line, say) never reaches GitHub, so it never gets
+        the 401 that would have it forgotten, and `gh` fails on every call in the sandbox.
         """
+        return not re.fullmatch(r"[\x21-\x7e]+", token)
+
+    @classmethod
+    def _github_token_rejected(cls, token: str) -> bool:
+        """Whether GitHub refuses the token (malformed, expired or revoked).
+
+        Only a malformed token or a 401 counts: offline, or with GitHub down, the token is kept.
+        """
+        if cls._github_token_malformed(token):
+            return True
         try:
             result = subprocess.run(
                 ["gh", "api", "user", "--silent"],  # noqa: S607 - only called once gh was found on PATH
@@ -473,7 +486,7 @@ class AgentCLI(OdevFrameworkMixin):
             ).password:
                 if not self._github_token_rejected(token):
                     return token
-                logger.warning("The stored GitHub token has expired or was revoked, it is forgotten.")
+                logger.warning("The stored GitHub token is malformed, expired or revoked, it is forgotten.")
                 self.store.secrets.invalidate(GITHUB_DOMAIN, scope="api")
         except Exception as e:  # noqa: BLE001 - the secret store may raise anything, the token is optional
             logger.debug(f"Could not retrieve GitHub secret: {e}")
@@ -487,7 +500,7 @@ class AgentCLI(OdevFrameworkMixin):
                 timeout=10,
                 check=False,
             )
-            if result.returncode == 0 and (token := result.stdout.strip()):
+            if result.returncode == 0 and (token := result.stdout.strip()) and not self._github_token_malformed(token):
                 return token
 
         if self.headless or self.config.ai.offer_github_access == "never":
@@ -514,7 +527,7 @@ class AgentCLI(OdevFrameworkMixin):
             The token is stored encrypted by odev."""
         )
         try:
-            return self.store.secrets.get(
+            token = self.store.secrets.get(
                 GITHUB_DOMAIN,
                 scope="api",
                 fields=["password"],
@@ -524,3 +537,10 @@ class AgentCLI(OdevFrameworkMixin):
         except Exception as e:  # noqa: BLE001 - the secret store may raise anything, the token is optional
             logger.debug(f"Could not store the GitHub secret: {e}")
             return None
+        if token and self._github_token_malformed(token):
+            # Not kept: a malformed token would break `gh` in the sandbox until it is removed by hand.
+            logger.warning("This is not a GitHub token (spaces, line breaks...), it is not kept.")
+            with contextlib.suppress(Exception):
+                self.store.secrets.invalidate(GITHUB_DOMAIN, scope="api")
+            token = None
+        return token
