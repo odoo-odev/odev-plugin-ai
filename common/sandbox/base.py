@@ -30,6 +30,28 @@ from odev.common.version import OdooVersion
 logger = logging.getLogger(__name__)
 
 
+def open_code_inside_workspaces(
+    binds: list[tuple[Path, Path, bool, bool]], code: set[Path]
+) -> list[tuple[Path, Path, bool, bool]]:
+    """Make odev's own code writable where the user opened a folder holding it read-write.
+
+    odev and its plugins are mounted read-only, as the agent must not change code that odev
+    runs outside the sandbox. Mounted after their parents, they used to stay read-only even
+    inside a workspace the user opened to work on them (`~/repos/odoo-odev` for
+    `odoo-odev/odev-plugin-ai`): only naming the plugin's own folder made it writable. A
+    folder the user opens read-write is a choice made knowingly, so it now covers them too.
+    """
+    workspaces = [dst for _src, dst, ro, primary in binds if primary and not ro]
+
+    def opened(dst: Path) -> bool:
+        return any(dst.is_relative_to(w) for w in workspaces)
+
+    return [
+        (src, dst, False, primary) if ro and src in code and opened(dst) else (src, dst, ro, primary)
+        for src, dst, ro, primary in binds
+    ]
+
+
 @dataclass
 class ExecutionSpec:
     """Backend-agnostic description of a sandboxed execution.
@@ -418,6 +440,11 @@ class Sandbox(OdevFrameworkMixin, ABC):
                 ],
             )
         )
+
+        code = {Path(self.odev.path).resolve()} | {
+            p.resolve() for p in self.odev.plugins_path.iterdir() if p.is_symlink()
+        }
+        binds = open_code_inside_workspaces(binds, code)
 
         # Sort binds by destination path length (ascending) to ensure parents are mounted before children.
         # For same length (e.g. same path), we ensure RW (ro=False) comes after RO (ro=True)
