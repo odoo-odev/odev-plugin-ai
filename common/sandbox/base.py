@@ -16,6 +16,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from odev.common import string
 from odev.common.console import console
@@ -26,6 +27,9 @@ from odev.common.odoobin import odoo_repositories
 from odev.common.python import PythonEnv
 from odev.common.version import OdooVersion
 
+
+if TYPE_CHECKING:
+    from odev.plugins.odev_plugin_ai.common.netproxy import NetSession
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +61,8 @@ class ExecutionSpec:
     odoo_filestore: Path | None = None
     primary_dirs: list[Path] | None = None
     mcp_servers: dict | None = None
+    net: "NetSession | None" = None
+    """The proxy the sandbox reaches the internet through; None keeps the host's network."""
 
 
 class Sandbox(OdevFrameworkMixin, ABC):

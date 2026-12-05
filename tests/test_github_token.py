@@ -56,6 +56,8 @@ def _agent(secrets: _Secrets) -> SimpleNamespace:
         config=SimpleNamespace(ai=SimpleNamespace(offer_github_access="ask")),
         _github_token_rejected=AgentCLI._github_token_rejected,
         _github_token_malformed=AgentCLI._github_token_malformed,
+        profile=None,
+        _github_scope="api",
     )
 
 

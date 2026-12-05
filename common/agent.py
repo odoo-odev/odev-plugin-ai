@@ -14,6 +14,7 @@ from odev.common.mixins.framework import OdevFrameworkMixin
 from .editor import PromptEditingAbortedError, edit_prompt
 from .handlers import get_agent_handler
 from .mcp import McpSetup, load_folder_servers
+from .netproxy import NetSession
 from .postgres import PostgresSandbox
 from .sandbox import ExecutionSpec, get_sandbox
 from .skills import skills_clone_path
@@ -42,13 +43,14 @@ class AgentCLI(OdevFrameworkMixin):
     sandbox-exec/Seatbelt on macOS) and an ephemeral PostgreSQL sandbox.
     """
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - the run's options, all keyword-defaulted
         self,
         cli: str,
         model: str = "auto",
         yolo: bool = False,
         headless: bool = False,
         edit: bool = False,
+        profile: str | None = None,
     ):
         super().__init__()
         host_home = Path.home().resolve()
@@ -60,6 +62,7 @@ class AgentCLI(OdevFrameworkMixin):
         self.headless = headless
         self.yolo = yolo or headless
         self.edit = edit and not headless
+        self.profile = profile
 
         if edit and headless:
             # Nothing to open an editor on, and nobody to close it: --headless exists to
@@ -174,7 +177,7 @@ class AgentCLI(OdevFrameworkMixin):
         # Deduplicate while preserving order
         return ":".join(dict.fromkeys(items))
 
-    def run(  # noqa: PLR0913 - carries the full sandbox invocation context
+    def run(  # noqa: PLR0912, PLR0913, PLR0915 - carries the full sandbox invocation context
         self,
         prompt: str,
         sandbox_dirs: list[str],
@@ -264,6 +267,7 @@ class AgentCLI(OdevFrameworkMixin):
             all_candidate_paths = [str(dst) for src, dst, _, primary in final_binds if src != host_home and primary]
 
             resume = self._resolve_resume(resume, cwd)
+            net = self._start_net_session(cwd)
 
             # In the system prompt of an agent that has one, so that the note also reaches a
             # session started without a prompt, and every resumed one. Otherwise only ever
@@ -272,6 +276,8 @@ class AgentCLI(OdevFrameworkMixin):
             # conversation opens with the agent answering its own sandbox description
             # instead of waiting.
             note = self._environment_note(database, cwd, final_binds, host_home)
+            if net:
+                note = f"{note} {net.note()}"
             system_prompt_args = [self.handler.system_prompt_flag, note] if self.handler.system_prompt_flag else []
             if not system_prompt_args and prompt:
                 prompt = f"(Environment: {note})\n\n{prompt}"
@@ -281,6 +287,8 @@ class AgentCLI(OdevFrameworkMixin):
             )
 
             if not agent_cmd:
+                if net:
+                    net.stop()
                 return False
 
             agent_cmd.extend(mcp_setup.args)
@@ -288,7 +296,13 @@ class AgentCLI(OdevFrameworkMixin):
 
             sandbox_path = self._build_sandbox_path(active_venv_path, host_home)
             env = {**self._build_env(host_home, sandbox_path, database), **mcp_setup.env}
-            secrets = self._setup_github_token()
+            if net:
+                # The token stays with the proxy, on the host: the sandbox gets a placeholder.
+                env.update(net.env())
+                agent_cmd = net.wrap(agent_cmd)
+                secrets = []
+            else:
+                secrets = self._setup_github_token()
 
             # Set up ephemeral PG (or pass-through to host PG) before the agent runs
             pg_sandbox = PostgresSandbox(headless=self.headless)
@@ -318,9 +332,67 @@ class AgentCLI(OdevFrameworkMixin):
                 odoo_filestore=odoo_filestore_path(host_home, database),
                 primary_dirs=[Path(d) for d in sandbox_dirs],
                 mcp_servers=mcp_servers,
+                net=net,
             )
 
-            return self.sandbox.execute(spec)
+            try:
+                return self.sandbox.execute(spec)
+            finally:
+                if net:
+                    self._end_net_session(net)
+
+    def _start_net_session(self, cwd: str) -> NetSession | None:
+        """Start the proxy the sandbox reaches the internet through, when `ai.net_filter` is on or audit."""
+        mode = self.config.ai.net_filter
+        if mode not in ("on", "audit"):
+            return None
+        if not sys.platform.startswith("linux"):
+            logger.warning("ai.net_filter is only supported on Linux for now: the sandbox keeps the network.")
+            return None
+        token = self._get_github_token() if shutil.which("gh") else None
+        profile = self.profile
+        audit = mode == "audit"
+        session = NetSession(
+            profile=profile or "",
+            allow=self.config.ai.net_patterns("allow", profile),
+            deny=self.config.ai.net_patterns("deny", profile),
+            github_token=token,
+            cwd=cwd,
+            on_always=lambda host: self.config.ai.add_net_allow(host, profile),
+            audit=audit,
+            interactive=not self.headless,
+        )
+        if audit:
+            logger.info(
+                f"Network audit{f' (profile {profile})' if profile else ''}: "
+                f"{'GitHub token kept on the host, ' if token else ''}all hosts pass and extra ones are logged."
+            )
+        else:
+            logger.info(
+                f"Network filtered{f' (profile {profile})' if profile else ''}: "
+                f"{'GitHub token kept on the host, ' if token else ''}"
+                "other hosts are asked about via Odesk, desktop notification, tmux, or `odev ai-net`."
+            )
+        return session
+
+    @staticmethod
+    def _end_net_session(net: NetSession) -> None:
+        """Stop the proxy and say which hosts the agent could not reach (or audited)."""
+        blocked = dict(net.blocked)
+        audited = dict(net.audited)
+        net.stop()
+        if blocked:
+            logger.info(
+                "Hosts refused to the agent during the session: "
+                + ", ".join(f"{host} ({n})" for host, n in sorted(blocked.items()))
+                + ". To allow one for good: `odev config ai.net_allow <hosts,...>`."
+            )
+        if audited:
+            logger.info(
+                "Extra hosts contacted during audit: "
+                + ", ".join(f"{host} ({n})" for host, n in sorted(audited.items()))
+                + ". To allow them: `odev config ai.net_allow <hosts,...>`."
+            )
 
     def _environment_note(
         self,
@@ -447,6 +519,11 @@ class AgentCLI(OdevFrameworkMixin):
         token = self._get_github_token()
         return [("GITHUB_TOKEN", token), ("GH_TOKEN", token)] if token else []
 
+    @property
+    def _github_scope(self) -> str:
+        """Where the GitHub token is stored: one per profile, ``api`` without one."""
+        return f"api:{self.profile}" if self.profile else "api"
+
     @staticmethod
     def _github_token_malformed(token: str) -> bool:
         """Whether the token cannot be a GitHub token at all.
@@ -482,17 +559,20 @@ class AgentCLI(OdevFrameworkMixin):
         """Find a GitHub token already set up, or offer to configure one."""
         try:
             if token := self.store.secrets.get(
-                GITHUB_DOMAIN, scope="api", fields=["password"], ask_missing=False
+                GITHUB_DOMAIN, scope=self._github_scope, fields=["password"], ask_missing=False
             ).password:
                 if not self._github_token_rejected(token):
                     return token
                 logger.warning("The stored GitHub token is malformed, expired or revoked, it is forgotten.")
-                self.store.secrets.invalidate(GITHUB_DOMAIN, scope="api")
+                self.store.secrets.invalidate(GITHUB_DOMAIN, scope=self._github_scope)
         except Exception as e:  # noqa: BLE001 - the secret store may raise anything, the token is optional
             logger.debug(f"Could not retrieve GitHub secret: {e}")
 
-        # Already logged in with `gh auth login`: nothing to ask.
+        # Already logged in with `gh auth login`: nothing to ask. That account is the
+        # default one; a profile has its own token, asked for below.
         with contextlib.suppress(OSError, subprocess.SubprocessError):
+            if self.profile:
+                raise OSError("a profile does not borrow gh's own login")
             result = subprocess.run(
                 ["gh", "auth", "token"],  # noqa: S607 - found on PATH just above
                 capture_output=True,
@@ -511,7 +591,12 @@ class AgentCLI(OdevFrameworkMixin):
             With that token, the agent can do on GitHub anything your account can do on the repositories you allow.
             If you are not sure, answer no: the agent works without it."""
         )
-        if not self.console.confirm("Give the AI agent a GitHub token?", default=False):
+        question = (
+            f"Give the AI agent a GitHub token for the profile {self.profile!r}?"
+            if self.profile
+            else ("Give the AI agent a GitHub token?")
+        )
+        if not self.console.confirm(question, default=False):
             self.config.ai.offer_github_access = "never"
             logger.info("You will not be asked again. To be asked again: `odev config ai.offer_github_access ask`.")
             return None
@@ -529,7 +614,7 @@ class AgentCLI(OdevFrameworkMixin):
         try:
             token = self.store.secrets.get(
                 GITHUB_DOMAIN,
-                scope="api",
+                scope=self._github_scope,
                 fields=["password"],
                 prompt_format="GitHub token:",
                 ask_missing=True,
@@ -541,6 +626,6 @@ class AgentCLI(OdevFrameworkMixin):
             # Not kept: a malformed token would break `gh` in the sandbox until it is removed by hand.
             logger.warning("This is not a GitHub token (spaces, line breaks...), it is not kept.")
             with contextlib.suppress(Exception):
-                self.store.secrets.invalidate(GITHUB_DOMAIN, scope="api")
+                self.store.secrets.invalidate(GITHUB_DOMAIN, scope=self._github_scope)
             token = None
         return token

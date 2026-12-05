@@ -1,0 +1,245 @@
+"""The sandbox network proxy: which hosts pass, and GitHub answers read to their end."""
+
+import json
+import shutil
+import socket
+import tempfile
+import threading
+from pathlib import Path
+
+import pytest
+
+from odev.plugins.odev_plugin_ai.common import netproxy
+from odev.plugins.odev_plugin_ai.common.netproxy import NetPolicy, _relay_response
+
+
+@pytest.fixture
+def runtime_dir(monkeypatch: pytest.MonkeyPatch):
+    """A short XDG_RUNTIME_DIR: a Unix socket path is limited to about a hundred bytes."""
+    path = Path(tempfile.mkdtemp(prefix="odev-t-", dir="/tmp"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(path))
+    yield path
+    shutil.rmtree(path, ignore_errors=True)
+
+
+def test_policy_allows_patterns_and_asks_for_the_rest() -> None:
+    policy = NetPolicy(allow=["pypi.org", "*.odoo.com"], deny=["evil.odoo.com"])
+
+    assert policy.decide("pypi.org") == "allow"
+    assert policy.decide("www.odoo.com") == "allow"
+    assert policy.decide("WWW.ODOO.COM.") == "allow"
+    assert policy.decide("evil.odoo.com") == "deny"
+    assert policy.decide("example.com") == "ask"
+
+
+def test_policy_never_matches_an_address_with_a_pattern() -> None:
+    """`*` would let every address through, and an address bypasses the names allowed."""
+    assert NetPolicy(allow=["*"]).decide("93.184.216.34") == "ask"
+
+
+def test_policy_remembers_answers(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(netproxy.time, "monotonic", lambda: now[0])
+    policy = NetPolicy(allow=[])
+
+    policy.record("once.example", "once")
+    policy.record("session.example", "session")
+    policy.record("no.example", "deny")
+    assert policy.decide("once.example") == "allow"
+    assert policy.decide("session.example") == "allow"
+    assert policy.decide("no.example") == "deny"
+
+    now[0] += netproxy.ONCE_SECONDS + 1
+    assert policy.decide("once.example") == "ask"
+    assert policy.decide("session.example") == "allow"
+    assert policy.decide("no.example") == "ask"
+
+
+def test_listening_ports_reads_the_tcp_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    header = "  sl  local_address rem_address   st tx_queue rx_queue\n"
+    tables = {
+        "tcp": header
+        + "   0: 0100007F:1F85 00000000:0000 0A 0\n"  # 127.0.0.1:8069 listening
+        + "   1: 0100007F:1F85 0100007F:A000 01 0\n",  # an established connection
+        "tcp6": header + "   0: 00000000000000000000000000000000:1F88 00000000:0000 0A 0\n",  # [::]:8072
+    }
+    real_path = Path
+
+    def fake_path(value: str) -> Path:
+        if value.startswith("/proc/42/net/"):
+            target = tmp_path / value.rsplit("/", 1)[1]
+            target.write_text(tables[target.name])
+            return target
+        return real_path(value)
+
+    monkeypatch.setattr(netproxy, "Path", fake_path)
+    assert netproxy.listening_ports(42) == {8069, 8072}
+
+
+@pytest.mark.parametrize(
+    ("answer", "body"),
+    [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", b"hello"),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n", b"lo\r\n0"),
+        (b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n", b"204"),
+    ],
+)
+def test_relay_response_stops_at_the_end_of_the_answer(answer: bytes, body: bytes) -> None:
+    """GitHub may keep the connection open: the answer is framed, never read to EOF."""
+    upstream, github = socket.socketpair()
+    client, user = socket.socketpair()
+    github.sendall(answer)  # and never closes
+
+    done = threading.Event()
+    threading.Thread(
+        target=lambda: (_relay_response(upstream, client, head_only=False), done.set()), daemon=True
+    ).start()
+
+    assert done.wait(5), "the relay waited for GitHub to close"
+    client.close()
+    received = b"".join(iter(lambda: user.recv(65536), b""))
+    assert body in received
+    assert b"Connection: close" in received
+    for sock in (upstream, github, user):
+        sock.close()
+
+
+def test_session_announces_itself_and_asks_odesk(runtime_dir: Path) -> None:
+    """A host outside the allowed ones is asked about on the approval socket, then let through."""
+    always: list[str] = []
+    session = netproxy.NetSession(
+        profile="perso", allow=[], deny=[], github_token=None, cwd="/w", on_always=always.append
+    )
+    try:
+        files = list((runtime_dir / "odev-ai-net").glob("*.json"))
+        assert len(files) == 1
+        described = json.loads(files[0].read_text())
+        assert described["profile"] == "perso"
+        assert "GH_TOKEN" not in session.env()
+
+        odesk = socket.socket(socket.AF_UNIX)
+        odesk.connect(described["approve"])
+        lines = odesk.makefile("r")
+        assert json.loads(lines.readline())["type"] == "hello"
+
+        result: list[tuple[bool, str]] = []
+        asking = threading.Thread(target=lambda: result.append(session._authorize("new.example", 443)))
+        asking.start()
+        ask = json.loads(lines.readline())
+        assert ask == {"type": "ask", "id": ask["id"], "host": "new.example", "port": 443}
+        odesk.sendall((json.dumps({"type": "answer", "id": ask["id"], "decision": "always"}) + "\n").encode())
+        asking.join(5)
+
+        assert result[0][0] is True
+        assert always == ["new.example"]
+        assert session.policy.decide("new.example") == "allow"
+        odesk.close()
+    finally:
+        session.stop()
+    assert not list((runtime_dir / "odev-ai-net").glob("*.json"))
+
+
+def test_nobody_to_ask_means_refused(runtime_dir: Path) -> None:
+    session = netproxy.NetSession(
+        profile="", allow=[], deny=[], github_token=None, cwd="/w", on_always=print, interactive=False
+    )
+    try:
+        allowed, why = session._authorize("new.example", 443)
+    finally:
+        session.stop()
+    assert not allowed
+    assert "no approval client" in why
+    assert session.blocked == {"new.example": 1}
+
+
+def test_local_prompter_is_used_when_no_socket_client_is_connected(runtime_dir: Path) -> None:
+    """Without Odesk or `odev ai-net`, the local prompter (tmux / notify-send) answers."""
+    seen: list[tuple[str, int, str]] = []
+    always: list[str] = []
+
+    def fake_prompter(host: str, port: int, profile: str, _timeout: float) -> str:
+        seen.append((host, port, profile))
+        return "always"
+
+    session = netproxy.NetSession(
+        profile="work",
+        allow=[],
+        deny=[],
+        github_token=None,
+        cwd="/w",
+        on_always=always.append,
+        prompter=fake_prompter,
+    )
+    try:
+        allowed, _why = session._authorize("docs.example", 443)
+        assert allowed is True
+        assert seen == [("docs.example", 443, "work")]
+        assert always == ["docs.example"]
+        assert session.policy.decide("docs.example") == "allow"
+    finally:
+        session.stop()
+
+
+def test_audit_mode_allows_and_records_unlisted_hosts(runtime_dir: Path) -> None:
+    session = netproxy.NetSession(
+        profile="",
+        allow=["allowed.example"],
+        deny=["blocked.example"],
+        github_token=None,
+        cwd="/w",
+        on_always=print,
+        audit=True,
+        interactive=False,
+    )
+    try:
+        assert session._authorize("allowed.example", 443)[0] is True
+        assert session._authorize("extra.example", 443)[0] is True
+        assert session._authorize("extra.example", 443)[0] is True
+        assert session._authorize("blocked.example", 443)[0] is False
+        assert session.audited == {"extra.example": 2}
+        assert session.blocked == {"blocked.example": 1}
+    finally:
+        session.stop()
+
+
+def test_grant_host_and_discover_sessions(runtime_dir: Path) -> None:
+    always: list[str] = []
+    session = netproxy.NetSession(
+        profile="perso",
+        allow=[],
+        deny=[],
+        github_token=None,
+        cwd="/w",
+        on_always=always.append,
+        interactive=False,
+    )
+    try:
+        sessions = netproxy.discover_sessions()
+        assert len(sessions) == 1
+        assert sessions[0]["id"] == session.id
+
+        assert netproxy.grant_host("api.example", "session") == 1
+        assert session.policy.decide("api.example") == "allow"
+
+        assert netproxy.grant_host("perm.example", "always") == 1
+        assert always == ["perm.example"]
+        assert session.policy.decide("perm.example") == "allow"
+    finally:
+        session.stop()
+    assert netproxy.discover_sessions() == []
+
+
+def test_detect_local_prompter_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TMUX", raising=False)
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    monkeypatch.setattr(netproxy.sys, "platform", "linux")
+    assert netproxy.detect_local_prompter() is None
+
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
+    monkeypatch.setattr(netproxy, "_notify_send_supports_actions", lambda: True)
+    assert netproxy.detect_local_prompter() is netproxy._prompt_notify_send
+
+    monkeypatch.setenv("TMUX", "tmux-session,123,0")
+    monkeypatch.setattr(netproxy.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "tmux" else None)
+    assert netproxy.detect_local_prompter() is netproxy._prompt_tmux
