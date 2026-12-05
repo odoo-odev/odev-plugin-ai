@@ -22,9 +22,6 @@ DEFAULT_NET_ALLOW = (
     "crates.io",
     "index.crates.io",
     "static.crates.io",
-    "odoo.com",
-    "*.odoo.com",
-    "*.odoo.sh",
 )
 """Hosts every profile reaches without asking, unless ``ai.net_allow`` says otherwise."""
 
