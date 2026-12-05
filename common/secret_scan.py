@@ -6,6 +6,7 @@ never leaves this module.
 """
 
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import asdict, dataclass
@@ -18,6 +19,31 @@ logger = logging.getLogger(__name__)
 
 SCAN_TIMEOUT = 300
 """Seconds a scan of one path may take before it is given up on."""
+
+MAX_TARGET_MEGABYTES = 5
+"""Files larger than this (compiled binaries, archives, dumps) are skipped."""
+
+SKIPPED_DIRS = (
+    r"\.git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    r"\.venv",
+    "venv",
+    "__pycache__",
+    r"\.tox",
+    r"\.pytest_cache",
+    r"\.mypy_cache",
+    r"\.ruff_cache",
+)
+"""Build and dependency directories skipped so gitleaks does not stall on compiled artifacts."""
+
+DEFAULT_CONFIG_TOML = (
+    "[extend]\nuseDefault = true\n\n[allowlist]\npaths = [\n"
+    f"  '''(^|/)({'|'.join(SKIPPED_DIRS)})(/|$).*''',\n"
+    "]\n"
+)
 
 
 @dataclass(frozen=True)
@@ -52,12 +78,21 @@ def scan_path(path: str | Path) -> list[Finding]:
         "json",
         "--report-path",
         "-",
+        "--max-target-megabytes",
+        str(MAX_TARGET_MEGABYTES),
         "--source",
         str(path),
     ]
 
+    env = os.environ.copy()
+    has_custom_config = (
+        "GITLEAKS_CONFIG" in env or "GITLEAKS_CONFIG_TOML" in env or (Path(path) / ".gitleaks.toml").is_file()
+    )
+    if not has_custom_config:
+        env["GITLEAKS_CONFIG_TOML"] = DEFAULT_CONFIG_TOML
+
     try:
-        result = subprocess.run(command, capture_output=True, text=True, timeout=SCAN_TIMEOUT, check=False)  # noqa: S603
+        result = subprocess.run(command, capture_output=True, text=True, timeout=SCAN_TIMEOUT, check=False, env=env)  # noqa: S603
     except (OSError, subprocess.SubprocessError) as error:
         raise ScanError(f"{path}: {error}") from error
 

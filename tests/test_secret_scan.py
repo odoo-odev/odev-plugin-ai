@@ -28,9 +28,20 @@ def test_scan_keeps_rule_file_line_only(monkeypatch, tmp_path):
 
 def test_scan_command_is_redacted_and_ungited(monkeypatch, tmp_path):
     seen = []
-    monkeypatch.setattr(secret_scan.subprocess, "run", lambda cmd, **k: seen.append(cmd) or completed(0, "[]"))
+    envs = []
+    monkeypatch.delenv("GITLEAKS_CONFIG", raising=False)
+    monkeypatch.delenv("GITLEAKS_CONFIG_TOML", raising=False)
+
+    def fake_run(cmd, **k):
+        seen.append(cmd)
+        envs.append(k.get("env", {}))
+        return completed(0, "[]")
+
+    monkeypatch.setattr(secret_scan.subprocess, "run", fake_run)
     assert secret_scan.scan_path(tmp_path) == []
-    assert {"--no-git", "--redact"} <= set(seen[0])
+    assert {"--no-git", "--redact", "--max-target-megabytes"} <= set(seen[0])
+    assert "GITLEAKS_CONFIG_TOML" in envs[0]
+    assert "node_modules" in envs[0]["GITLEAKS_CONFIG_TOML"]
 
 
 def test_scan_errors(monkeypatch, tmp_path):
