@@ -8,7 +8,6 @@ never leaves this module.
 import json
 import shutil
 import subprocess
-import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -16,9 +15,6 @@ from odev.common.logging import logging
 
 
 logger = logging.getLogger(__name__)
-
-REPORT_PREFIX = "ODEV_SECRET_SCAN"
-"""Marker of the single stdout line carrying the machine-readable report."""
 
 SCAN_TIMEOUT = 300
 """Seconds a scan of one path may take before it is given up on."""
@@ -98,16 +94,21 @@ def scan_paths(paths: list[str | Path]) -> tuple[list[Finding], list[str]]:
     return findings, failed
 
 
-def emit_report(status: str, scanned: list[str], findings: list[Finding], failed: list[str]) -> None:
-    """Print the report as one ``ODEV_SECRET_SCAN {json}`` line on stdout, for a GUI to read.
+def build_report(paths: list[str | Path]) -> dict:
+    """Scan ``paths`` and return the report: what a command prints with ``--format json``.
 
-    ``status`` is one of ``clean``, ``findings`` or ``unavailable`` (gitleaks is missing).
+    ``status`` is ``clean``, ``findings`` or ``unavailable`` (gitleaks is missing, nothing was scanned);
+    ``failed`` lists the paths gitleaks could not scan.
     """
-    report = {
-        "status": status,
+    scanned = list(dict.fromkeys(str(path) for path in paths if Path(path).exists()))
+
+    if not gitleaks_available():
+        return {"status": "unavailable", "scanned": [], "findings": [], "failed": []}
+
+    findings, failed = scan_paths(scanned)
+    return {
+        "status": "findings" if findings else "clean",
         "scanned": scanned,
         "findings": [asdict(finding) for finding in findings],
         "failed": failed,
     }
-    sys.stdout.write(f"{REPORT_PREFIX} {json.dumps(report, separators=(',', ':'))}\n")
-    sys.stdout.flush()

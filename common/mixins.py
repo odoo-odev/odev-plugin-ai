@@ -23,7 +23,7 @@ from odev.common.version import OdooVersion
 from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
 from odev.plugins.odev_plugin_ai.common.handlers.base import which_agent
 from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
-from odev.plugins.odev_plugin_ai.common.secret_scan import Finding, emit_report, gitleaks_available, scan_paths
+from odev.plugins.odev_plugin_ai.common.secret_scan import build_report
 from odev.plugins.odev_plugin_ai.common.skills import ensure_skills
 
 
@@ -544,34 +544,28 @@ class AICommandMixin:
     def _ensure_no_secrets(self, sandbox_dirs: list[str], extra_dirs: list[str]) -> bool:
         """Scan the folders the sandbox mounts and the attached files for secrets; return False to abort.
 
-        Findings are reported by rule, file and line only. A machine-readable copy goes to stdout as one
-        ``ODEV_SECRET_SCAN {json}`` line (see :func:`emit_report`).
+        Findings are shown by rule, file and line only. The same scan is available on its own as
+        ``odev ai-scan``.
         """
-        paths = [*sandbox_dirs, *extra_dirs, *(str(f) for f in self.args.scan_files)]
+        report = build_report([*sandbox_dirs, *extra_dirs, *(str(f) for f in self.args.scan_files)])
 
-        if not gitleaks_available():
-            emit_report("unavailable", [], [], [])
+        if report["status"] == "unavailable":
             return self._confirm_secret_scan(
                 "gitleaks is not installed: the folders and files the agent will see were NOT scanned for secrets "
                 "(https://github.com/gitleaks/gitleaks#installing)."
             )
 
-        findings, failed = scan_paths(paths)
-        emit_report("findings" if findings else "clean", paths, findings, failed)
+        if report["failed"]:
+            logger.warning(f"Could not scan for secrets: {', '.join(report['failed'])}")
 
-        if failed:
-            logger.warning(f"Could not scan for secrets: {', '.join(failed)}")
-
+        findings = report["findings"]
         if not findings:
             return True
 
-        self._print_findings(findings)
-        return self._confirm_secret_scan(f"{len(findings)} potential secret(s) found in what the agent will see.")
-
-    @staticmethod
-    def _print_findings(findings: list[Finding]) -> None:
         for finding in findings:
-            console.print(f"  {finding.rule}: {finding.file}:{finding.line}", markup=False, highlight=False)
+            console.print(f"  {finding['rule']}: {finding['file']}:{finding['line']}", markup=False, highlight=False)
+
+        return self._confirm_secret_scan(f"{len(findings)} potential secret(s) found in what the agent will see.")
 
     def _skills_version(self, database: str | None, version: str | None) -> str | None:
         """Resolve the Odoo version whose source skills to add, explicit or inferred.
