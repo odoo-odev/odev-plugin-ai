@@ -43,6 +43,10 @@ following tools must be installed on your host system:
     curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh
     rtk init --global
     ```
+-   **Rust (rustup)**: optional, to work on Rust projects (cargo, rustc, rustfmt, clippy). `~/.rustup` and
+    `~/.cargo/bin` are bound **read-only**; the agent can build in its workspace but cannot alter the toolchain.
+    Cargo's home is a separate cache (`~/.cache/odev-ai/cargo`), so `~/.cargo/config.toml` and registry tokens
+    (`credentials.toml`) are never exposed. Crates are downloaded from crates.io, which the network proxy allows.
 -   **Node.js & npm (npx)**: Essential for automatic browser provisioning (Chrome) during tour tests and AI-driven UI
     validation.
     ```bash

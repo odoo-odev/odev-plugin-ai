@@ -146,6 +146,11 @@ class AgentCLI(OdevFrameworkMixin):
         }
         if database:
             env["PGDATABASE"] = database
+        if (host_home / ".rustup").is_dir():
+            # The toolchain is read-only. Cargo's home is a cache of its own, never ~/.cargo,
+            # which can hold registry tokens (credentials.toml) the agent has no use for.
+            env["RUSTUP_HOME"] = str(host_home / ".rustup")
+            env["CARGO_HOME"] = str(host_home / ".cache" / "odev-ai" / "cargo")
         return env
 
     def _build_sandbox_path(self, active_venv_path: Path | None, host_home: Path) -> str:
@@ -165,6 +170,8 @@ class AgentCLI(OdevFrameworkMixin):
             [
                 str(host_home / ".npm-global" / "bin"),
                 str(host_home / ".local" / "bin"),
+                # cargo, rustc, rustfmt, clippy-driver: rustup's proxies, bound read-only
+                str(host_home / ".cargo" / "bin"),
             ]
         )
         if sys.platform == "darwin":
