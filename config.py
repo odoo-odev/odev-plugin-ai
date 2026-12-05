@@ -6,6 +6,28 @@ from odev.common.config import Section
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 """How a refresh date is written to the config file, matching odev's own sections."""
 
+DEFAULT_NET_ALLOW = (
+    "anthropic.com",
+    "*.anthropic.com",
+    "claude.ai",
+    "*.claude.ai",
+    "claude.com",
+    "*.claude.com",
+    "github.com",
+    "*.github.com",
+    "*.githubusercontent.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "registry.npmjs.org",
+    "crates.io",
+    "index.crates.io",
+    "static.crates.io",
+    "odoo.com",
+    "*.odoo.com",
+    "*.odoo.sh",
+)
+"""Hosts every profile reaches without asking, unless ``ai.net_allow`` says otherwise."""
+
 
 class AiSection(Section):
     _name = "ai"
@@ -126,9 +148,7 @@ class AiSection(Section):
     @property
     def net_allow(self) -> str:
         """Hosts every profile reaches without asking, comma-separated (`*.odoo.com` allowed)."""
-        from .common.netproxy import DEFAULT_ALLOW  # noqa: PLC0415 - keep the config import light
-
-        return self.get("net_allow", ",".join(DEFAULT_ALLOW))
+        return self.get("net_allow", ",".join(DEFAULT_NET_ALLOW))
 
     @net_allow.setter
     def net_allow(self, value: str):

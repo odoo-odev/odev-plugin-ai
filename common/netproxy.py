@@ -130,28 +130,6 @@ def github_org_from_request(host: str, target: str) -> str | None:
     return None
 
 
-DEFAULT_ALLOW = (
-    "anthropic.com",
-    "*.anthropic.com",
-    "claude.ai",
-    "*.claude.ai",
-    "claude.com",
-    "*.claude.com",
-    "github.com",
-    "*.github.com",
-    "*.githubusercontent.com",
-    "pypi.org",
-    "files.pythonhosted.org",
-    "registry.npmjs.org",
-    "crates.io",
-    "index.crates.io",
-    "static.crates.io",
-    "odoo.com",
-    "*.odoo.com",
-    "*.odoo.sh",
-)
-"""Hosts every profile reaches without asking, unless ``ai.net_allow`` says otherwise."""
-
 ONCE_SECONDS = 120
 """How long "once" lets a host through: one request opens several connections."""
 
