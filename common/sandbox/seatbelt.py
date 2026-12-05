@@ -472,7 +472,7 @@ class SeatbeltSandbox(Sandbox):
             # the agent came back with.
             with contextlib.suppress(OSError):
                 secrets_file.unlink(missing_ok=True)
-        self._terminate_pg(spec.pg_process)
+        self._end_pg(spec)
         if keep_artifacts:
             # Drop everything except sandbox_tmp (where profile/launcher live).
             self._cleanup_paths([spec.playground, spec.proxy_dir, spec.pg_data_dir])

@@ -131,6 +131,16 @@ class AICommandMixin:
         default=False,
     )
 
+    keep_db = args.String(
+        aliases=["--keep-db"],
+        description="Save the database the agent worked on as a new local database when the session ends "
+        "(`--keep-db=NAME`, or '<database>-ai' by default; never overwrites a database). Only when the "
+        "session is closed normally, and the attachments (filestore) are not copied.",
+        default=None,
+        nargs="?",
+        const="",
+    )
+
     headless = args.Flag(
         aliases=["-H", "--headless"],
         description="Run the AI agent in non-interactive (headless) mode.",
@@ -550,6 +560,8 @@ class AICommandMixin:
             should_clone = self._ensure_database_safety(database)
             if not should_clone:
                 database = None
+        if self.args.keep_db is not None and not database:
+            logger.warning("--keep-db needs a database cloned into the sandbox: nothing will be kept.")
 
         agent = self.get_ai_agent()
 
@@ -565,4 +577,5 @@ class AICommandMixin:
             database=database,
             resume=self.args.resume,
             ephemeral_pg=ephemeral_pg,
+            keep_db=self.args.keep_db if database else None,
         )
