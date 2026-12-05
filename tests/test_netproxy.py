@@ -281,3 +281,26 @@ def test_history_events_and_revoke(runtime_dir: Path) -> None:
         sock.close()
     finally:
         session.stop()
+
+
+@pytest.mark.parametrize(
+    ("host", "target", "expected"),
+    [
+        ("api.github.com", "/repos/odoo-ps/my-project/pulls?state=open", "odoo-ps"),
+        ("api.github.com", "/orgs/Odoo/repos", "odoo"),
+        ("api.github.com", "/user", None),
+        ("api.github.com", "/graphql", None),
+        ("github.com", "/odoo-ps/my-project.git/info/refs?service=git-upload-pack", "odoo-ps"),
+        ("github.com", "/orgs/odoo/teams", "odoo"),
+        ("github.com", "/settings/tokens", None),
+        ("uploads.github.com", "/repos/crupuk/demo/releases/1/assets", "crupuk"),
+    ],
+)
+def test_github_org_from_request(host: str, target: str, expected: str | None) -> None:
+    assert netproxy.github_org_from_request(host, target) == expected
+
+
+def test_detect_github_org_from_repo_path(tmp_path: Path) -> None:
+    repo = tmp_path / "odoo-ps" / "client-a"
+    repo.mkdir(parents=True)
+    assert netproxy.detect_github_org(repo, repo_path=tmp_path) == "odoo-ps"

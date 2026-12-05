@@ -30,6 +30,7 @@ import functools
 import ipaddress
 import json
 import os
+import re
 import shutil
 import socket
 import ssl
@@ -55,6 +56,79 @@ PLACEHOLDER_TOKEN = "odev-proxied"  # noqa: S105 - deliberately not a secret
 
 GITHUB_HOSTS = ("github.com", "api.github.com", "uploads.github.com")
 """Hosts whose TLS the proxy opens to put the profile's GitHub token on the requests."""
+
+_GITHUB_REMOTE_RE = re.compile(r"github\.com[:/]([^/\s]+)/[^/\s]+", re.IGNORECASE)
+_GITHUB_RESERVED_PATHS = frozenset(
+    {
+        "login",
+        "logout",
+        "sessions",
+        "settings",
+        "notifications",
+        "explore",
+        "topics",
+        "trending",
+        "collections",
+        "events",
+        "sponsors",
+        "features",
+        "enterprise",
+        "pricing",
+        "about",
+        "search",
+        "orgs",
+        "users",
+        "api",
+        "assets",
+    }
+)
+
+
+def detect_github_org(cwd: str | Path, repo_path: str | Path | None = None) -> str | None:
+    """Infer the GitHub organisation for ``cwd`` from its git origin or ``<repo_path>/<org>/<repo>``."""
+    path = Path(cwd).resolve()
+    git_bin = shutil.which("git")
+    if git_bin:
+        try:
+            res = subprocess.run(  # noqa: S603 - fixed system binary
+                [git_bin, "-C", str(path), "remote", "get-url", "origin"],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+            )
+            if res.returncode == 0:
+                if match := _GITHUB_REMOTE_RE.search(res.stdout.strip()):
+                    return match.group(1).lower()
+                # Non-GitHub remote (e.g. self-hosted Forgejo): do not guess a GitHub org from the path.
+                return None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if repo_path:
+        with contextlib.suppress(ValueError):
+            rel = path.relative_to(Path(repo_path).resolve())
+            if len(rel.parts) >= 2:  # noqa: PLR2004 - <org>/<repo>
+                return rel.parts[0].lower()
+    return None
+
+
+def github_org_from_request(host: str, target: str) -> str | None:
+    """Extract the GitHub organisation/owner from an HTTP request path, or None when global."""
+    parts = [p for p in target.split("?", 1)[0].strip("/").split("/") if p]
+    if len(parts) < 2:  # noqa: PLR2004
+        return None
+    first = parts[0].lower()
+    if (host == "api.github.com" and first in ("repos", "orgs", "users")) or (
+        host == "uploads.github.com" and first == "repos"
+    ):
+        return parts[1].lower()
+    if host == "github.com":
+        if first == "orgs":
+            return parts[1].lower()
+        if first not in _GITHUB_RESERVED_PATHS:
+            return first
+    return None
+
 
 DEFAULT_ALLOW = (
     "anthropic.com",
@@ -908,6 +982,7 @@ class NetSession:
         cwd: str,
         on_always: Callable[[str], None],
         on_remove_always: Callable[[str], None] | None = None,
+        github_token_for_org: Callable[[str | None], str | None] | None = None,
         audit: bool = False,
         interactive: bool = True,
         prompter: Prompter | None = None,
@@ -918,6 +993,7 @@ class NetSession:
         self.on_always = on_always
         self.on_remove_always = on_remove_always
         self.github_token = github_token
+        self.github_token_for_org = github_token_for_org
         self.audit = audit
         self.interactive = interactive
         self.prompter = prompter
@@ -943,7 +1019,7 @@ class NetSession:
         self.log_file = self.host_dir / "net.log"
 
         shutil.copyfile(Path(__file__).with_name("netrelay.py"), self.relay_script)
-        self.ca = SessionCA(self.host_dir) if github_token else None
+        self.ca = SessionCA(self.host_dir) if (github_token or github_token_for_org) else None
         if self.ca:
             self.ca.write_bundle(self.ca_bundle)
 
@@ -1037,7 +1113,7 @@ class NetSession:
             "cwd": self.cwd,
             "approve": str(self.host_dir / "approve.sock"),
             "ports": {str(k): v for k, v in self.publisher.mapping.items()} if hasattr(self, "publisher") else {},
-            "github": bool(self.github_token),
+            "github": bool(self.github_token or self.github_token_for_org),
             "audit": self.audit,
             "allow": list(self.policy.allow),
             "deny": list(self.policy.deny),
@@ -1196,7 +1272,7 @@ class NetSession:
         if not allowed:
             _refuse(client, host, why)
             return
-        if self.ca and self.github_token and host in GITHUB_HOSTS and port == 443:  # noqa: PLR2004 - HTTPS
+        if self.ca and (self.github_token or self.github_token_for_org) and host in GITHUB_HOSTS and port == 443:  # noqa: PLR2004 - HTTPS
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             self._github(client, host)
             return
@@ -1231,8 +1307,8 @@ class NetSession:
         _splice(client, upstream)
 
     def _github(self, client: socket.socket, host: str) -> None:
-        """Open the client's TLS, put the profile's token on its request, send it to GitHub."""
-        assert self.ca and self.github_token  # noqa: S101 - only called with both
+        """Open the client's TLS, put the org/profile token on its request, send it to GitHub."""
+        assert self.ca and (self.github_token or self.github_token_for_org)  # noqa: S101 - only called with both
         tls = self.ca.server_context(host).wrap_socket(client, server_side=True)
         head, rest = _read_head(tls)
         if not head:
@@ -1245,10 +1321,16 @@ class NetSession:
         if fields.get("expect", "").lower() == "100-continue":
             # The body is read here before GitHub sees the request: the client must not wait for it.
             tls.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+        parts = request_line.split(" ", 2)
+        org = github_org_from_request(host, parts[1]) if len(parts) >= 2 else None  # noqa: PLR2004
+        token = (self.github_token_for_org(org) if self.github_token_for_org else None) or self.github_token
         # Kept alive towards GitHub so that it frames its answer (a length or chunks):
         # with Connection: close it may end the body by closing, and not close.
-        headers += [("Authorization", _github_authorization(host, self.github_token)), ("Connection", "keep-alive")]
-        self._log(f"github {host} {request_line.rsplit(' ', 1)[0]}")
+        if token:
+            headers.append(("Authorization", _github_authorization(host, token)))
+        headers.append(("Connection", "keep-alive"))
+        self._log(f"github {host} ({org or 'default'}) {request_line.rsplit(' ', 1)[0]}")
+        self._record_event("github", host, 443, org or "default")
 
         upstream = ssl.create_default_context().wrap_socket(
             socket.create_connection((host, 443), timeout=15), server_hostname=host

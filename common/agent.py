@@ -14,7 +14,7 @@ from odev.common.mixins.framework import OdevFrameworkMixin
 from .editor import PromptEditingAbortedError, edit_prompt
 from .handlers import get_agent_handler
 from .mcp import McpSetup, load_folder_servers
-from .netproxy import NetSession
+from .netproxy import NetSession, detect_github_org
 from .postgres import PostgresSandbox
 from .sandbox import ExecutionSpec, get_sandbox
 from .skills import skills_clone_path
@@ -349,7 +349,10 @@ class AgentCLI(OdevFrameworkMixin):
         if not sys.platform.startswith("linux"):
             logger.warning("ai.net_filter is only supported on Linux for now: the sandbox keeps the network.")
             return None
-        token = self._get_github_token() if shutil.which("gh") else None
+        repo_path = getattr(getattr(self.config, "odev", None), "repo_path", None)
+        cwd_org = detect_github_org(cwd, repo_path=repo_path)
+        token = self._get_github_token(org=cwd_org) if shutil.which("gh") else None
+        token_for_org = self._make_github_token_resolver(cwd_org, token) if shutil.which("gh") else None
         profile = self.profile
         audit = mode == "audit"
         session = NetSession(
@@ -357,24 +360,58 @@ class AgentCLI(OdevFrameworkMixin):
             allow=self.config.ai.net_patterns("allow", profile),
             deny=self.config.ai.net_patterns("deny", profile),
             github_token=token,
+            github_token_for_org=token_for_org,
             cwd=cwd,
             on_always=lambda host: self.config.ai.add_net_allow(host, profile),
             on_remove_always=lambda host: self.config.ai.remove_net_allow(host, profile),
             audit=audit,
             interactive=not self.headless,
         )
+        scope_label = f"org {cwd_org}" if cwd_org else (f"profile {profile}" if profile else "")
         if audit:
             logger.info(
-                f"Network audit{f' (profile {profile})' if profile else ''}: "
+                f"Network audit{f' ({scope_label})' if scope_label else ''}: "
                 f"{'GitHub token kept on the host, ' if token else ''}all hosts pass and extra ones are logged."
             )
         else:
             logger.info(
-                f"Network filtered{f' (profile {profile})' if profile else ''}: "
+                f"Network filtered{f' ({scope_label})' if scope_label else ''}: "
                 f"{'GitHub token kept on the host, ' if token else ''}"
                 "other hosts are asked about via Odesk, desktop notification, tmux, or `odev ai-net`."
             )
         return session
+
+    def _stored_github_token(self, scope: str) -> str | None:
+        """Read a stored GitHub token for ``scope`` without prompting."""
+        try:
+            token = self.store.secrets.get(GITHUB_DOMAIN, scope=scope, fields=["password"], ask_missing=False).password
+            if token and not self._github_token_malformed(token):
+                return token
+        except Exception as e:  # noqa: BLE001 - secret store may raise anything
+            logger.debug(f"Could not retrieve GitHub secret for {scope}: {e}")
+        return None
+
+    def _make_github_token_resolver(self, cwd_org: str | None, fallback: str | None):
+        """Return a cached resolver picking ``api:<org>`` -> ``api:<cwd_org>`` -> ``api:<profile>`` -> ``api``."""
+        cache: dict[str | None, str | None] = {}
+
+        def resolve(org: str | None) -> str | None:
+            key = org.lower() if org else None
+            if key in cache:
+                return cache[key]
+            candidates = [
+                *(f"api:{o}" for o in (key, cwd_org, self.profile) if o),
+                "api",
+            ]
+            found = None
+            for scope in dict.fromkeys(candidates):
+                if tok := self._stored_github_token(scope):
+                    found = tok
+                    break
+            cache[key] = found or fallback
+            return cache[key]
+
+        return resolve
 
     @staticmethod
     def _end_net_session(net: NetSession) -> None:
@@ -556,24 +593,26 @@ class AgentCLI(OdevFrameworkMixin):
             return False
         return result.returncode != 0 and "HTTP 401" in result.stderr
 
-    def _get_github_token(self) -> str | None:
-        """Find a GitHub token already set up, or offer to configure one."""
-        try:
-            if token := self.store.secrets.get(
-                GITHUB_DOMAIN, scope=self._github_scope, fields=["password"], ask_missing=False
-            ).password:
-                if not self._github_token_rejected(token):
-                    return token
-                logger.warning("The stored GitHub token is malformed, expired or revoked, it is forgotten.")
-                self.store.secrets.invalidate(GITHUB_DOMAIN, scope=self._github_scope)
-        except Exception as e:  # noqa: BLE001 - the secret store may raise anything, the token is optional
-            logger.debug(f"Could not retrieve GitHub secret: {e}")
+    def _get_github_token(self, org: str | None = None) -> str | None:
+        """Find a GitHub token already set up (by org, profile or default), or offer to configure one."""
+        scope = f"api:{org}" if org else self._github_scope
+        for candidate in dict.fromkeys([scope, self._github_scope, "api"]):
+            try:
+                if token := self.store.secrets.get(
+                    GITHUB_DOMAIN, scope=candidate, fields=["password"], ask_missing=False
+                ).password:
+                    if not self._github_token_rejected(token):
+                        return token
+                    logger.warning("The stored GitHub token is malformed, expired or revoked, it is forgotten.")
+                    self.store.secrets.invalidate(GITHUB_DOMAIN, scope=candidate)
+            except Exception as e:  # noqa: BLE001 - the secret store may raise anything, the token is optional
+                logger.debug(f"Could not retrieve GitHub secret: {e}")
 
         # Already logged in with `gh auth login`: nothing to ask. That account is the
-        # default one; a profile has its own token, asked for below.
+        # default one; an explicit org or profile has its own token, asked for below.
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            if self.profile:
-                raise OSError("a profile does not borrow gh's own login")
+            if org or self.profile:
+                raise OSError("an org or profile does not borrow gh's own login")
             result = subprocess.run(
                 ["gh", "auth", "token"],  # noqa: S607 - found on PATH just above
                 capture_output=True,
@@ -592,11 +631,10 @@ class AgentCLI(OdevFrameworkMixin):
             With that token, the agent can do on GitHub anything your account can do on the repositories you allow.
             If you are not sure, answer no: the agent works without it."""
         )
-        question = (
-            f"Give the AI agent a GitHub token for the profile {self.profile!r}?"
-            if self.profile
-            else ("Give the AI agent a GitHub token?")
+        target = (
+            f" for the organisation {org!r}" if org else (f" for the profile {self.profile!r}" if self.profile else "")
         )
+        question = f"Give the AI agent a GitHub token{target}?"
         if not self.console.confirm(question, default=False):
             self.config.ai.offer_github_access = "never"
             logger.info("You will not be asked again. To be asked again: `odev config ai.offer_github_access ask`.")
@@ -615,7 +653,7 @@ class AgentCLI(OdevFrameworkMixin):
         try:
             token = self.store.secrets.get(
                 GITHUB_DOMAIN,
-                scope=self._github_scope,
+                scope=scope,
                 fields=["password"],
                 prompt_format="GitHub token:",
                 ask_missing=True,
@@ -627,6 +665,6 @@ class AgentCLI(OdevFrameworkMixin):
             # Not kept: a malformed token would break `gh` in the sandbox until it is removed by hand.
             logger.warning("This is not a GitHub token (spaces, line breaks...), it is not kept.")
             with contextlib.suppress(Exception):
-                self.store.secrets.invalidate(GITHUB_DOMAIN, scope=self._github_scope)
+                self.store.secrets.invalidate(GITHUB_DOMAIN, scope=scope)
             token = None
         return token
