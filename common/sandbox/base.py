@@ -161,6 +161,43 @@ def collect_git_protection_binds(
     return result
 
 
+PROTECTED_DESK_DIRS_RELATIVE: tuple[str, ...] = (
+    ".config/odev-desk",
+    ".local/share/com.odoo.odev-desk",
+    "Library/Application Support/com.odoo.odev-desk",
+    "Library/WebKit/com.odoo.odev-desk",
+)
+
+
+def collect_protected_config_masks(
+    binds: list[tuple[Path, Path, bool, bool]],
+    host_home: Path,
+) -> list[Path]:
+    """Return guest paths to mask with a tmpfs whenever a writable bind exposes Odesk's config.
+
+    Prevents a sandboxed agent from modifying Odesk's profiles, extra folders, launchers or
+    WebView storage even if a broad parent folder (such as ``~/.config``) was added.
+    """
+    protected = [(host_home / rel).resolve() for rel in PROTECTED_DESK_DIRS_RELATIVE]
+    masked: list[Path] = []
+    seen: set[Path] = set()
+    for src, dst, ro, _primary in binds:
+        if ro:
+            continue
+        resolved_src = src.resolve()
+        for p in protected:
+            if resolved_src == p or resolved_src.is_relative_to(p):
+                target = dst
+            elif p.is_relative_to(resolved_src):
+                target = dst / p.relative_to(resolved_src)
+            else:
+                continue
+            if target not in seen:
+                seen.add(target)
+                masked.append(target)
+    return masked
+
+
 @dataclass
 class ExecutionSpec:
     """Backend-agnostic description of a sandboxed execution.

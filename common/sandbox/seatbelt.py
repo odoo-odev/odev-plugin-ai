@@ -31,7 +31,12 @@ from pathlib import Path
 from odev.common.console import console
 from odev.common.logging import logging
 
-from .base import ExecutionSpec, Sandbox, collect_git_protection_binds
+from .base import (
+    PROTECTED_DESK_DIRS_RELATIVE,
+    ExecutionSpec,
+    Sandbox,
+    collect_git_protection_binds,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -87,6 +92,7 @@ DENY_USER_SECRETS_RELATIVE: tuple[str, ...] = (
     "Library/Mail",
     "Library/Messages",
     "Library/Safari",
+    *PROTECTED_DESK_DIRS_RELATIVE,
 )
 
 #: Subpaths the agent ALWAYS gets RW access to, regardless of the spec.
