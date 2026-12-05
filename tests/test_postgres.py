@@ -53,3 +53,36 @@ def test_spares_young_dir(scan_root: Path):
     young.mkdir()
     PostgresSandbox.cleanup_orphans()
     assert young.is_dir()
+
+
+class _Host(PostgresSandbox):
+    """A sandbox whose host PostgreSQL is faked, to see which names `keep_database` settles on."""
+
+    def __init__(self, existing: set[str]):
+        super().__init__()
+        self.existing = existing
+        self.created: list[str] = []
+
+    def _host_database_exists(self, host_socket_dir, port, name):
+        return name in self.existing
+
+    def _create_database(self, socket_dir, user, database, port="5432"):
+        self.created.append(database)
+        return False  # stops before any dump: only the name is under test
+
+
+def test_keep_database_never_reuses_a_host_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    (tmp_path / ".s.PGSQL.5432").touch()
+    monkeypatch.setattr(PostgresSandbox, "_host_socket_dir", staticmethod(lambda: tmp_path))
+    host = _Host({"demo-ai"})
+    host.keeper("demo", "", tmp_path)()
+    assert len(host.created) == 1
+    assert host.created[0].startswith("demo-ai-") and host.created[0] != "demo-ai"
+
+
+def test_keep_database_refuses_an_exotic_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    (tmp_path / ".s.PGSQL.5432").touch()
+    monkeypatch.setattr(PostgresSandbox, "_host_socket_dir", staticmethod(lambda: tmp_path))
+    host = _Host(set())
+    assert host.keep_database("demo", "x'; DROP DATABASE demo; --", tmp_path) is False
+    assert host.created == []

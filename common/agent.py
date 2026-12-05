@@ -173,6 +173,7 @@ class AgentCLI(OdevFrameworkMixin):
         resume: str | None = None,
         ephemeral_pg: bool = True,
         cwd: str | None = None,
+        keep_db: str | None = None,
     ) -> bool:
         """Run the AI agent within the platform-appropriate sandbox.
 
@@ -182,6 +183,9 @@ class AgentCLI(OdevFrameworkMixin):
         the command's are allowed without the agent asking first. Each definition carries its own environment: a stdio MCP
         server inherits only an allowlist from the agent, so the sandbox secrets do not
         reach it.
+
+        ``keep_db`` names the host database the session's one is saved to when the session ends
+        (see `PostgresSandbox.keep_database`); it needs ``database`` and the ephemeral cluster.
 
         ``extra_ro_bind_dirs`` are mounted readable but not writable, for source the
         agent is meant to consult rather than edit.
@@ -284,6 +288,11 @@ class AgentCLI(OdevFrameworkMixin):
                 pg_data_dir=pg_data_dir,
                 ephemeral=ephemeral_pg,
             )
+            keep = (
+                pg_sandbox.keeper(database, keep_db, proxy_dir)
+                if keep_db is not None and database and pg_process
+                else None
+            )
 
             spec = ExecutionSpec(
                 agent_cmd=agent_cmd,
@@ -300,6 +309,7 @@ class AgentCLI(OdevFrameworkMixin):
                 database=database,
                 db_user=db_user,
                 pg_process=pg_process,
+                keep_db=keep,
                 active_venv_path=active_venv_path,
                 odoo_filestore=host_home / ".local" / "share" / "Odoo",
                 primary_dirs=[Path(d) for d in sandbox_dirs],

@@ -425,7 +425,7 @@ class BwrapSandbox(Sandbox):
             logger.error(f"Failed to run {self.cli}: {e}")
             returncode = 1
         finally:
-            self._terminate_pg(spec.pg_process)
+            self._end_pg(spec)
             try:
                 self._rescue_home_files(spec.playground, home_before)
             except Exception as e:  # noqa: BLE001 - a failed rescue must not keep the cleanup below from running
