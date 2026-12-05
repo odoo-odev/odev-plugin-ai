@@ -302,7 +302,7 @@ class AgentCLI(OdevFrameworkMixin):
                 agent_cmd = net.wrap(agent_cmd)
                 secrets = []
             else:
-                secrets = self._setup_github_token()
+                secrets = self._setup_github_token(cwd)
 
             # Set up ephemeral PG (or pass-through to host PG) before the agent runs
             pg_sandbox = PostgresSandbox(headless=self.headless)
@@ -538,7 +538,7 @@ class AgentCLI(OdevFrameworkMixin):
             logger.debug(f"Could not read the latest session id for {self.cli!r}: {e}")
             return None
 
-    def _setup_github_token(self) -> list[tuple[str, str]]:
+    def _setup_github_token(self, cwd: str | None = None) -> list[tuple[str, str]]:
         """Return the GitHub token to hand the agent, for `gh` to open pull requests.
 
         A token lets the agent act on GitHub with the user's rights, so it is never asked
@@ -554,7 +554,9 @@ class AgentCLI(OdevFrameworkMixin):
                 self.config.ai.gh_tip_shown = "true"
             return []
 
-        token = self._get_github_token()
+        repo_path = getattr(getattr(self.config, "odev", None), "repo_path", None)
+        cwd_org = detect_github_org(cwd, repo_path=repo_path) if cwd else None
+        token = self._get_github_token(org=cwd_org)
         return [("GITHUB_TOKEN", token), ("GH_TOKEN", token)] if token else []
 
     @property
