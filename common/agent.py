@@ -373,6 +373,12 @@ class AgentCLI(OdevFrameworkMixin):
                 "ephemeral PostgreSQL cluster. Use 'psql' to work directly with it."
             )
 
+        lines.append(
+            "Git hooks (`.git/hooks`) and repository configs (`.git/config`) are mounted read-only "
+            "to protect the host: `git commit` and `git checkout` work normally, and to run linters "
+            "without installing hooks use `pre-commit run` directly."
+        )
+
         lines.append(self._tools_note())
 
         return "\n".join(lines)
