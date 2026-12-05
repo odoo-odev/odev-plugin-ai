@@ -150,6 +150,15 @@ expiration, only the repositories the agent works on, and only these permissions
 repository of your account. Only stored tokens are used while the agent runs; odev offers to store the one of
 the working folder's organisation when the session starts.
 
+Store, check or forget the token of an organisation at any time (the token is read on stdin, never from the
+arguments; Odesk uses this too):
+
+```sh
+echo "$TOKEN" | odev ai-token set my-org
+odev ai-token status my-org   # stored | missing
+odev ai-token remove my-org
+```
+
 ## RTK (Rust Token Killer) Integration
 
 `odev` now automatically supports [RTK](https://github.com/rtk-ai/rtk) to compress terminal output and reduce LLM token
