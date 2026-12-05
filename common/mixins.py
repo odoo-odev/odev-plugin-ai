@@ -174,6 +174,12 @@ class AICommandMixin:
         default=[],
     )
 
+    profile = args.String(
+        aliases=["--profile"],
+        description="""The profile to run as (e.g. odoo, perso): its own GitHub token and allowed hosts.
+        Defaults to the ODESK_PROFILE environment variable, which Odesk sets.""",
+        default=None,
+    )
     sandbox = args.Flag(
         aliases=["--sandbox"],
         description="Force the agent to run in a throwaway playground instead of the current directory.",
@@ -323,6 +329,7 @@ class AICommandMixin:
             yolo=self.args.yolo,
             headless=self.args.headless,
             edit=self.args.edit,
+            profile=self.args.profile or os.environ.get("ODESK_PROFILE") or None,
         )
         self._auto_update_cli(agent, final_cli)
         return agent

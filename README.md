@@ -133,6 +133,33 @@ A folder's servers also serve its sub-folders; on a name both have, the deeper f
 `${VAR}` is replaced from your environment; the servers run inside the sandbox, so a token given that way is readable by
 the agent, like the one handed to `gh`.
 
+## Network filter and GitHub tokens
+
+With `odev config ai.net_filter on` (Linux only), the sandbox has no network of its own: everything goes through a
+proxy running on your machine. Only the hosts of `ai.net_allow` (and `ai.net_allow_<profile>`) pass; any other host is
+asked about through Odesk, a tmux popup, a desktop notification or `odev ai-net`, and refused when nobody answers.
+`audit` lets everything through and lists the extra hosts at the end of the session.
+
+When `gh` is installed, the proxy also holds the GitHub token: the sandbox only sees a placeholder, and the proxy puts
+the real token on requests to `github.com` and `api.github.com`. The token is chosen by the organisation of the
+repository the request targets (`api:<org>`), then by the organisation of the working folder, the profile (`api:<profile>`)
+and finally the default one (`api`). Create it as a fine-grained personal access token
+(<https://github.com/settings/personal-access-tokens/new>) with the organisation as resource owner, a short
+expiration, only the repositories the agent works on, and only these permissions: Contents (read-only), Pull requests
+(read and write), Actions (read-only) and Commit statuses (read-only). Avoid classic tokens: they reach every
+repository of your account. Only stored tokens are used while the agent runs; odev offers to store the one of
+the working folder's organisation when the session starts.
+
+Store, check or forget the token of an organisation at any time (the token is read on stdin, never from the
+arguments; Odesk uses this too):
+
+```sh
+echo "$TOKEN" | odev ai-token set my-org
+odev ai-token status my-org   # stored | missing
+odev ai-token check my-org    # ok, or why the token is wider than the agent needs
+odev ai-token remove my-org
+```
+
 ## RTK (Rust Token Killer) Integration
 
 `odev` now automatically supports [RTK](https://github.com/rtk-ai/rtk) to compress terminal output and reduce LLM token
