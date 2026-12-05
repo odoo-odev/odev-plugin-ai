@@ -52,6 +52,115 @@ def open_code_inside_workspaces(
     ]
 
 
+_GIT_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".tox",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".cache",
+    }
+)
+
+_GIT_PROTECTED_ENTRIES: tuple[str, ...] = ("hooks", "config", "config.worktree")
+_GIT_WORKTREE_PROTECTED_ENTRIES: tuple[str, ...] = ("config.worktree", "gitdir")
+
+
+def _collect_git_dir_binds(git_dir: Path, guest_git_dir: Path) -> list[tuple[Path, Path, bool]]:
+    """Return ``(src, dst, ro)`` mounts protecting a ``.git`` directory without breaking commits.
+
+    The ``.git`` directory itself is bound read-write so it becomes a mountpoint (blocking
+    ``mv .git .git.bak && cp -r ...`` with ``EBUSY``), while ``hooks``, ``config``, and
+    ``config.worktree`` are bound read-only on top of it. Submodule gitdirs under
+    ``.git/modules`` and worktree metadata under ``.git/worktrees`` receive the same treatment.
+    """
+    result: list[tuple[Path, Path, bool]] = [(git_dir, guest_git_dir, False)]
+
+    for entry in _GIT_PROTECTED_ENTRIES:
+        src = git_dir / entry
+        if src.exists() and not src.is_symlink():
+            result.append((src, guest_git_dir / entry, True))
+
+    worktrees_dir = git_dir / "worktrees"
+    if worktrees_dir.is_dir() and not worktrees_dir.is_symlink():
+        with contextlib.suppress(OSError):
+            for wt in sorted(worktrees_dir.iterdir()):
+                if not wt.is_dir() or wt.is_symlink():
+                    continue
+                for entry in _GIT_WORKTREE_PROTECTED_ENTRIES:
+                    src = wt / entry
+                    if src.exists() and not src.is_symlink():
+                        result.append((src, guest_git_dir / "worktrees" / wt.name / entry, True))
+
+    modules_dir = git_dir / "modules"
+    if modules_dir.is_dir() and not modules_dir.is_symlink():
+        for dirpath, dirnames, _filenames in os.walk(modules_dir, followlinks=False):
+            dirnames.sort()
+            current = Path(dirpath)
+            if (current / "HEAD").is_file():
+                rel = current.relative_to(git_dir)
+                guest_mod = guest_git_dir / rel
+                result.append((current, guest_mod, False))
+                for entry in _GIT_PROTECTED_ENTRIES:
+                    src = current / entry
+                    if src.exists() and not src.is_symlink():
+                        result.append((src, guest_mod / entry, True))
+                # Only recurse into nested submodules, not into objects/refs/logs.
+                dirnames[:] = [d for d in dirnames if d == "modules"]
+
+    return result
+
+
+def collect_git_protection_binds(
+    binds: list[tuple[Path, Path, bool, bool]],
+) -> list[tuple[Path, Path, bool]]:
+    """Recursively find ``.git`` directories and worktree files in writable binds to protect.
+
+    Returns an ordered, deduplicated list of ``(src, dst, ro)`` mounts to layer on top of
+    writable workspace binds:
+
+    - For each ``.git`` directory: ``.git`` itself is mounted RW (pinning it as a mountpoint)
+      and ``.git/hooks``, ``.git/config``, ``.git/config.worktree`` (plus submodule/worktree
+      equivalents) are mounted RO. ``git commit``, ``git checkout``, and ``pre-commit run``
+      continue to work normally.
+    - For each ``.git`` file (worktree or submodule ``gitdir:`` pointer): the file is mounted RO
+      so it cannot be redirected to a forged gitdir inside the workspace.
+    """
+    result: list[tuple[Path, Path, bool]] = []
+    seen_dst: set[Path] = set()
+
+    def add(item: tuple[Path, Path, bool]) -> None:
+        if item[1] not in seen_dst:
+            seen_dst.add(item[1])
+            result.append(item)
+
+    for src, dst, ro, _primary in binds:
+        if ro or not src.is_dir() or src.is_symlink():
+            continue
+        for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+            current = Path(dirpath)
+            if ".git" in dirnames:
+                dirnames.remove(".git")
+                git_dir = current / ".git"
+                if not git_dir.is_symlink():
+                    guest_git_dir = dst / git_dir.relative_to(src)
+                    for item in _collect_git_dir_binds(git_dir, guest_git_dir):
+                        add(item)
+            elif ".git" in filenames:
+                git_file = current / ".git"
+                if not git_file.is_symlink():
+                    guest_git_file = dst / git_file.relative_to(src)
+                    add((git_file, guest_git_file, True))
+
+            dirnames[:] = sorted(d for d in dirnames if d not in _GIT_SCAN_SKIP_DIRS)
+
+    return result
+
+
 @dataclass
 class ExecutionSpec:
     """Backend-agnostic description of a sandboxed execution.
