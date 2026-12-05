@@ -240,6 +240,14 @@ class BwrapSandbox(Sandbox):
                 "--ro-bind-try",
                 str(host_home / ".local/bin"),
                 str(host_home / ".local/bin"),
+                # Rust toolchain (rustup), read-only: only the binaries of ~/.cargo, not its
+                # config or credentials. Cargo's own cache is under ~/.cache (see AgentCLI).
+                "--ro-bind-try",
+                str(host_home / ".rustup"),
+                str(host_home / ".rustup"),
+                "--ro-bind-try",
+                str(host_home / ".cargo/bin"),
+                str(host_home / ".cargo/bin"),
                 "--chdir",
                 cwd,
                 "--unshare-all",
@@ -321,6 +329,8 @@ class BwrapSandbox(Sandbox):
             ".local/share/fonts",
             ".npm-global",
             ".local/bin",
+            ".rustup",
+            ".cargo/bin",
             ".local/share/Odoo",
             ".local/share/claude",
         ]:
