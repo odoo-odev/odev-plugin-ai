@@ -23,6 +23,7 @@ from odev.common.version import OdooVersion
 from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
 from odev.plugins.odev_plugin_ai.common.handlers.base import which_agent
 from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
+from odev.plugins.odev_plugin_ai.common.secret_scan import Finding, emit_report, gitleaks_available, scan_paths
 from odev.plugins.odev_plugin_ai.common.skills import ensure_skills
 
 
@@ -168,6 +169,20 @@ class AICommandMixin:
         aliases=["--sandbox"],
         description="Force the agent to run in a throwaway playground instead of the current directory.",
         default=False,
+    )
+
+    allow_secrets = args.Flag(
+        aliases=["--allow-secrets"],
+        description="Start the agent even if the secret scan finds secrets (or cannot run); "
+        "headless runs are otherwise blocked.",
+        default=False,
+    )
+
+    scan_files = args.List(
+        aliases=["--scan-files"],
+        description="Comma-separated list of extra files (pasted or attached) to scan for secrets before the "
+        "agent starts.",
+        default=[],
     )
 
     version = args.String(
@@ -513,6 +528,51 @@ class AICommandMixin:
 
         return [str(target_dir)]
 
+    def _confirm_secret_scan(self, message: str) -> bool:
+        """Ask whether to go on despite ``message``; headless runs only go on with ``--allow-secrets``."""
+        logger.warning(message)
+
+        if self.args.allow_secrets:
+            return True
+
+        if self.args.headless:
+            logger.error("Refusing to start headless; pass --allow-secrets to start anyway.")
+            return False
+
+        return self.console.confirm("Start the agent anyway?", default=False)
+
+    def _ensure_no_secrets(self, sandbox_dirs: list[str], extra_dirs: list[str]) -> bool:
+        """Scan the folders the sandbox mounts and the attached files for secrets; return False to abort.
+
+        Findings are reported by rule, file and line only. A machine-readable copy goes to stdout as one
+        ``ODEV_SECRET_SCAN {json}`` line (see :func:`emit_report`).
+        """
+        paths = [*sandbox_dirs, *extra_dirs, *(str(f) for f in self.args.scan_files)]
+
+        if not gitleaks_available():
+            emit_report("unavailable", [], [], [])
+            return self._confirm_secret_scan(
+                "gitleaks is not installed: the folders and files the agent will see were NOT scanned for secrets "
+                "(https://github.com/gitleaks/gitleaks#installing)."
+            )
+
+        findings, failed = scan_paths(paths)
+        emit_report("findings" if findings else "clean", paths, findings, failed)
+
+        if failed:
+            logger.warning(f"Could not scan for secrets: {', '.join(failed)}")
+
+        if not findings:
+            return True
+
+        self._print_findings(findings)
+        return self._confirm_secret_scan(f"{len(findings)} potential secret(s) found in what the agent will see.")
+
+    @staticmethod
+    def _print_findings(findings: list[Finding]) -> None:
+        for finding in findings:
+            console.print(f"  {finding.rule}: {finding.file}:{finding.line}", markup=False, highlight=False)
+
     def _skills_version(self, database: str | None, version: str | None) -> str | None:
         """Resolve the Odoo version whose source skills to add, explicit or inferred.
 
@@ -551,6 +611,10 @@ class AICommandMixin:
             if not should_clone:
                 database = None
 
+        extra_dirs = [str(d) for d in self.args.dirs]
+        if not self._ensure_no_secrets(sandbox_dirs, [*extra_dirs, *(extra_ro_bind_dirs or [])]):
+            return False
+
         agent = self.get_ai_agent()
 
         agent.handler.ensure_skills_discoverable()
@@ -559,7 +623,7 @@ class AICommandMixin:
         return agent.run(
             prompt,
             sandbox_dirs=sandbox_dirs,
-            extra_bind_dirs=[str(d) for d in self.args.dirs] or None,
+            extra_bind_dirs=extra_dirs or None,
             extra_ro_bind_dirs=extra_ro_bind_dirs,
             mcp_servers=mcp_servers,
             database=database,
