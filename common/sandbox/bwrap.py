@@ -17,7 +17,7 @@ from odev.common.browsers import Chrome
 from odev.common.console import console
 from odev.common.logging import logging
 
-from .base import ExecutionSpec, Sandbox
+from .base import ExecutionSpec, Sandbox, collect_git_protection_binds
 
 
 logger = logging.getLogger(__name__)
@@ -294,6 +294,11 @@ class BwrapSandbox(Sandbox):
 
         for src, dst, ro, _is_primary in final_binds:
             ensure_dst(dst, is_dir=src.is_dir())
+            cmd.extend(["--ro-bind-try" if ro else "--bind-try", str(src), str(dst)])
+
+        # Layer .git protection on top of all writable workspace binds so hooks and
+        # repository configs cannot be altered to execute code outside the sandbox.
+        for src, dst, ro in collect_git_protection_binds(final_binds):
             cmd.extend(["--ro-bind-try" if ro else "--bind-try", str(src), str(dst)])
 
     def _add_postgres_socket_binds(self, cmd: list[str], proxy_dir: Path) -> None:
