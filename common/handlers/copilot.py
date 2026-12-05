@@ -6,6 +6,10 @@ from .base import BaseAgentHandler
 
 
 class CopilotHandler(BaseAgentHandler):
+    # Copilot CLI prefers GH_TOKEN over its own login, and a fine-grained token lacks "Copilot Requests".
+    # `gh` still finds the account of the user in ~/.config/gh, which is shared with the sandbox.
+    exports_github_token = False
+
     def get_config_dirs(self):
         return [".copilot", ".config/github-copilot", ".config/gh"]
 
