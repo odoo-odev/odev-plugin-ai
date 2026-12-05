@@ -4,13 +4,17 @@ Usage::
 
     echo "$TOKEN" | odev ai-token set my-org   # The token is read on stdin, never from the arguments
     odev ai-token status my-org               # Prints `stored` or `missing`
+    odev ai-token check my-org                # Prints `ok` or one warning code per line when the token is too broad
     odev ai-token remove my-org
 """
 
 from __future__ import annotations
 
+import json
 import re
 import sys
+import urllib.error
+import urllib.request
 
 from odev.common import args
 from odev.common.commands import Command
@@ -26,12 +30,61 @@ ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 """What GitHub accepts as a user or organisation name."""
 
 
+API = "https://api.github.com"
+MANY_REPOSITORIES = 20
+"""Beyond this many repositories, a token is more than "the repositories the agent works on"."""
+
+BROAD_SCOPES = ("repo", "workflow", "admin:org", "admin:repo_hook", "delete_repo", "write:org", "admin:public_key")
+
+
+def _api(path: str, token: str) -> tuple[object, dict[str, str]]:
+    request = urllib.request.Request(  # noqa: S310 - fixed https URL
+        f"{API}{path}", headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"}
+    )
+
+    with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310 - fixed https URL
+        return json.load(response), {k.lower(): v for k, v in response.headers.items()}
+
+
+def _can_write(repository: object) -> bool:
+    permissions = repository.get("permissions") if isinstance(repository, dict) else None
+    return bool(permissions and (permissions.get("push") or permissions.get("admin")))
+
+
+def audit_github_token(token: str) -> list[str]:
+    """Warning codes for a token wider than the agent needs, empty when it looks right.
+
+    GitHub does not list the permissions of a fine-grained token: only write access to the code and
+    the number of repositories it reaches can be seen. The other permissions are not verifiable.
+    """
+    try:
+        if not token.startswith("github_pat_"):
+            _, headers = _api("/user", token)
+            scopes = {s.strip() for s in headers.get("x-oauth-scopes", "").split(",") if s.strip()}
+            return ["classic", *(f"scope:{scope}" for scope in sorted(scopes & set(BROAD_SCOPES)))]
+
+        repositories, _ = _api("/user/repos?per_page=100", token)
+    except (urllib.error.URLError, OSError, ValueError):
+        return ["unchecked"]
+
+    warnings = []
+    repositories = repositories if isinstance(repositories, list) else []
+
+    if any(_can_write(repo) for repo in repositories):
+        warnings.append("write_code")
+
+    if len(repositories) > MANY_REPOSITORIES:
+        warnings.append(f"many_repositories:{len(repositories)}")
+
+    return warnings
+
+
 class AITokenCommand(Command):
     """Store, check or forget the GitHub token the sandbox uses for an organisation."""
 
     _name = "ai-token"
 
-    action = args.String(description="'set' (token on stdin), 'status' or 'remove'.")
+    action = args.String(description="'set' (token on stdin), 'status', 'check' or 'remove'.")
     org = args.String(description="GitHub organisation (or user) the token is for.")
 
     def run(self) -> None:
@@ -48,11 +101,13 @@ class AITokenCommand(Command):
         elif action == "status":
             token = self.store.secrets.get(GITHUB_DOMAIN, scope=scope, fields=["password"], ask_missing=False).password
             print("stored" if token else "missing")  # noqa: T201 - the output is read by Odesk
+        elif action == "check":
+            self._check(scope)
         elif action == "remove":
             self.store.secrets.invalidate(GITHUB_DOMAIN, scope=scope)
             logger.info(f"The GitHub token of {org} is forgotten.")
         else:
-            raise self.error(f"Unknown action {action!r}. Use `set`, `status` or `remove`.")
+            raise self.error(f"Unknown action {action!r}. Use `set`, `status`, `check` or `remove`.")
 
     def _set(self, scope: str) -> None:
         token = sys.stdin.read().strip()
@@ -62,3 +117,11 @@ class AITokenCommand(Command):
 
         self.store.secrets.set(GITHUB_DOMAIN, "", token, scope=scope)
         logger.info(f"The GitHub token of {scope.removeprefix('api:')} is stored.")
+
+    def _check(self, scope: str) -> None:
+        token = self.store.secrets.get(GITHUB_DOMAIN, scope=scope, fields=["password"], ask_missing=False).password
+
+        if not token:
+            raise self.error("No token is stored for this organisation.")
+
+        print("\n".join(audit_github_token(token)) or "ok")  # noqa: T201 - the output is read by Odesk

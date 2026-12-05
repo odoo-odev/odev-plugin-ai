@@ -156,6 +156,7 @@ arguments; Odesk uses this too):
 ```sh
 echo "$TOKEN" | odev ai-token set my-org
 odev ai-token status my-org   # stored | missing
+odev ai-token check my-org    # ok, or why the token is wider than the agent needs
 odev ai-token remove my-org
 ```
 
