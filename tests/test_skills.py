@@ -26,6 +26,7 @@ from odev.plugins.odev_plugin_ai.common.skills import (
     NPM_LOCK,
     SKILLS_REPO,
     SKILL_TARGETS,
+    _refresh_repository,
     _skills_in,
     extra_skill_repositories,
     install_skills,
@@ -301,3 +302,44 @@ def test_malformed_repositories_are_ignored() -> None:
     """Entries not shaped like `organization/name` are skipped rather than failing a run."""
     repos = ["not-a-repo", "a/b/c", "/x", "x/", "ok/one"]
     assert extra_skill_repositories(_config(repos)) == ["ok/one"]
+
+
+@pytest.fixture
+def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """A cloned skills repository on `main`, recording the git calls."""
+    calls: list[str] = []
+
+    class FakeGit:
+        exists = True
+        branch = "main"
+
+        def __init__(self, *_args) -> None:
+            pass
+
+        def checkout(self, revision=None, **_kwargs) -> None:
+            calls.append(f"checkout {revision}")
+
+        def fetch(self, **_kwargs) -> None:
+            calls.append("fetch")
+
+        def pull(self, **_kwargs) -> None:
+            calls.append("pull")
+
+    monkeypatch.setattr("odev.common.connectors.git.GitConnector", FakeGit)
+    odev = SimpleNamespace(config=SimpleNamespace(paths=SimpleNamespace(repositories=Path("/nowhere"))))
+    return SimpleNamespace(calls=calls, odev=odev)
+
+
+def test_configured_branch_is_checked_out_before_pull(skills_git: SimpleNamespace) -> None:
+    _refresh_repository(skills_git.odev, SKILLS_REPO, False, "wip")
+    assert skills_git.calls == ["fetch", "checkout wip", "pull"]
+
+
+def test_current_branch_is_not_checked_out_again(skills_git: SimpleNamespace) -> None:
+    _refresh_repository(skills_git.odev, SKILLS_REPO, True, "main")
+    assert skills_git.calls == ["fetch", "pull"]
+
+
+def test_no_branch_and_no_pull_does_nothing(skills_git: SimpleNamespace) -> None:
+    _refresh_repository(skills_git.odev, SKILLS_REPO, False)
+    assert skills_git.calls == []
