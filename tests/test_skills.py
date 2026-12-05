@@ -356,15 +356,20 @@ def test_builtin_skill_stays_linked(clones: SimpleNamespace) -> None:
 
 @pytest.fixture
 def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
-    """A cloned skills repository whose refresh is due, recording the git calls."""
+    """A cloned skills repository on `main` whose refresh is due, recording the git calls."""
     calls: list[str] = []
 
     class FakeGit:
         exists = True
         path = Path("/nowhere")
+        branch = "main"
+        default_branch = "main"
 
         def __init__(self, *_args) -> None:
             pass
+
+        def checkout(self, revision=None, **_kwargs) -> None:
+            calls.append(f"checkout {revision}")
 
         def fetch(self, **_kwargs) -> None:
             calls.append("fetch")
@@ -376,13 +381,18 @@ def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr("odev.plugins.odev_plugin_ai.common.skills.install_skills", lambda *a, **k: None)
     config = SimpleNamespace(
         skills=SimpleNamespace(
-            date=None, is_refresh_needed=lambda: True, disabled=[], repositories=[], installed_repositories=[]
+            date=None,
+            is_refresh_needed=lambda: True,
+            disabled=[],
+            branch="",
+            repositories=[],
+            installed_repositories=[],
         )
     )
     odev = SimpleNamespace(
         config=SimpleNamespace(paths=SimpleNamespace(repositories=Path("/nowhere"))), home_path=Path("/nowhere")
     )
-    return SimpleNamespace(calls=calls, config=config, odev=odev)
+    return SimpleNamespace(calls=calls, config=config, odev=odev, git_cls=FakeGit)
 
 
 def test_due_refresh_pulls(skills_git: SimpleNamespace) -> None:
@@ -401,6 +411,29 @@ def test_headless_run_does_not_pull(skills_git: SimpleNamespace) -> None:
 def test_no_pull_leaves_the_clone_alone(skills_git: SimpleNamespace) -> None:
     _refresh_repository(skills_git.odev, SKILLS_REPO, pull=False)
     assert skills_git.calls == []
+
+
+def test_configured_branch_is_checked_out_before_pull(skills_git: SimpleNamespace) -> None:
+    _refresh_repository(skills_git.odev, SKILLS_REPO, pull=False, branch="wip")
+    assert skills_git.calls == ["fetch", "checkout wip", "pull"]
+
+
+def test_current_branch_is_not_checked_out_again(skills_git: SimpleNamespace) -> None:
+    _refresh_repository(skills_git.odev, SKILLS_REPO, pull=True, branch="main")
+    assert skills_git.calls == ["fetch", "pull"]
+
+
+def test_headless_run_does_not_switch_branch(skills_git: SimpleNamespace) -> None:
+    """A changed branch waits for the next interactive run: a headless one never runs git."""
+    skills_git.config.skills.branch = "wip"
+    ensure_skills(skills_git.odev, skills_git.config, [], refresh=False)
+    assert skills_git.calls == []
+
+
+def test_clearing_branch_switches_back_to_default(skills_git: SimpleNamespace) -> None:
+    skills_git.git_cls.branch = "beta"
+    _refresh_repository(skills_git.odev, SKILLS_REPO, pull=False, branch=None)
+    assert skills_git.calls == ["fetch", "checkout main", "pull"]
 
 
 def _version_command(monkeypatch: pytest.MonkeyPatch, cwd_version: str | None) -> SimpleNamespace:

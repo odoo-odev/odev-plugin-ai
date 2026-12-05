@@ -131,6 +131,7 @@ supported agent you have installed — symlinked for the agents that follow one,
 ```bash
 odev config skills.disabled odoo_upgrade_skill,test_skill  # skip specific skills
 odev config skills.interval 7                              # refresh the skills weekly instead of daily
+odev config skills.branch beta                             # install PS skills from another branch (empty = default)
 odev config skills.repositories my-org/extra-skills        # add your own skill repositories
 ```
 
