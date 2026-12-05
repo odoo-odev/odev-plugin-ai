@@ -143,7 +143,11 @@ asked about through Odesk, a tmux popup, a desktop notification or `odev ai-net`
 When `gh` is installed, the proxy also holds the GitHub token: the sandbox only sees a placeholder, and the proxy puts
 the real token on requests to `github.com` and `api.github.com`. The token is chosen by the organisation of the
 repository the request targets (`api:<org>`), then by the organisation of the working folder, the profile (`api:<profile>`)
-and finally the default one (`api`). Only stored tokens are used while the agent runs; odev offers to store the one of
+and finally the default one (`api`). Create it as a fine-grained personal access token
+(<https://github.com/settings/personal-access-tokens/new>) with the organisation as resource owner, a short
+expiration, only the repositories the agent works on, and only these permissions: Contents (read-only), Pull requests
+(read and write), Actions (read-only) and Commit statuses (read-only). Avoid classic tokens: they reach every
+repository of your account. Only stored tokens are used while the agent runs; odev offers to store the one of
 the working folder's organisation when the session starts.
 
 ## RTK (Rust Token Killer) Integration

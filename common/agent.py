@@ -646,7 +646,8 @@ class AgentCLI(OdevFrameworkMixin):
             - Expiration: a short one (e.g. 30 days), odev asks for a new token once it has expired;
             - Resource owner: the organization of the repositories (it may need the organization's approval);
             - Repository access: only the repositories the agent should work on;
-            - Permissions: Contents (read and write) and Pull requests (read and write).
+            - Permissions, nothing else: Contents (read-only), Pull requests (read and write),
+              Actions (read-only) and Commit statuses (read-only).
             Avoid classic tokens (ghp_...): they give access to every repository of your account.
             The token is stored encrypted by odev."""
         )
