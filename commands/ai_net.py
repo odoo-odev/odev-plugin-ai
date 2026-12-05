@@ -200,6 +200,13 @@ class AINetCommand(Command):
                 if ports:
                     ports_str = ", ".join(f"127.0.0.1:{dst} (sandbox :{src})" for src, dst in ports.items())
                     self.console.print(f"[dim][{sid}] published ports: {ports_str}[/dim]")
+            elif mtype == "event":
+                kind = msg.get("kind", "")
+                colour = {"allow": "green", "deny": "red", "audit": "yellow", "github": "cyan"}.get(kind, "dim")
+                self.console.print(
+                    f"[dim]{msg.get('ts', '')}[/dim] [{colour}]{kind:6}[/{colour}] "
+                    f"{msg.get('host', '')}:{msg.get('port', '')} [dim]({msg.get('source', '')})[/dim]"
+                )
             elif mtype == "ask":
                 asks.put((sid, msg))
             elif mtype == "settled":

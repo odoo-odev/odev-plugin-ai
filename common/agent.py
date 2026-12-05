@@ -359,6 +359,7 @@ class AgentCLI(OdevFrameworkMixin):
             github_token=token,
             cwd=cwd,
             on_always=lambda host: self.config.ai.add_net_allow(host, profile),
+            on_remove_always=lambda host: self.config.ai.remove_net_allow(host, profile),
             audit=audit,
             interactive=not self.headless,
         )

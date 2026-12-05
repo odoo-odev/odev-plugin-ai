@@ -84,6 +84,12 @@ DENIED_MEMO_SECONDS = 30
 ASK_TIMEOUT = 60
 """How long a connection waits for an answer before it is refused."""
 
+EPHEMERAL_PORT_START = 32768
+"""Linux ephemeral port range start: internal IPC sockets (e.g. Antigravity, Node) bind here."""
+
+MAX_HISTORY = 200
+"""How many recent connection events are kept in memory for Odesk / `odev ai-net`."""
+
 SYSTEM_CA_BUNDLES = (
     "/etc/pki/tls/certs/ca-bundle.crt",  # Fedora, RHEL
     "/etc/ssl/certs/ca-certificates.crt",  # Debian, Ubuntu, Arch
@@ -292,10 +298,34 @@ class NetPolicy:
         with self.lock:
             if decision == "once":
                 self.grants[host] = now + ONCE_SECONDS
+                self.refused.pop(host, None)
             elif decision in ("session", "always"):
                 self.grants[host] = None
+                self.refused.pop(host, None)
+                if decision == "always" and host not in [p.strip().lower() for p in self.allow]:
+                    self.allow.append(host)
             else:
                 self.refused[host] = now + DENIED_MEMO_SECONDS
+
+    def revoke(self, host: str) -> None:
+        """Remove a previously granted or allowed host from this session."""
+        host = host.lower().rstrip(".")
+        with self.lock:
+            self.grants.pop(host, None)
+            self.refused.pop(host, None)
+            self.allow = [p for p in self.allow if p.strip().lower() != host]
+
+    def active_grants(self) -> list[dict[str, str]]:
+        """Return currently active temporary/session grants."""
+        now = time.monotonic()
+        result: list[dict[str, str]] = []
+        with self.lock:
+            for host, until in sorted(self.grants.items()):
+                if until is None:
+                    result.append({"host": host, "scope": "session"})
+                elif until > now:
+                    result.append({"host": host, "scope": "once"})
+        return result
 
 
 # --- approval ----------------------------------------------------------------
@@ -316,10 +346,12 @@ class ApprovalHub:
         path: Path,
         hello: Callable[[], dict],
         on_grant: Callable[[str, str], None] | None = None,
+        on_revoke: Callable[[str], None] | None = None,
     ):
         self.path = path
         self.hello = hello
         self.on_grant = on_grant
+        self.on_revoke = on_revoke
         self.clients: list[socket.socket] = []
         self.pending: dict[str, dict] = {}
         self.lock = threading.Lock()
@@ -371,8 +403,18 @@ class ApprovalHub:
                         self._settle(message["id"], message["decision"])
                     elif msg_type == "grant":
                         self._handle_grant(client, str(message["host"]), str(message.get("decision", "session")))
+                    elif msg_type == "revoke":
+                        self._handle_revoke(client, str(message["host"]))
         with self.lock:
             self.clients = [c for c in self.clients if c is not client]
+
+    def _handle_revoke(self, client: socket.socket, host: str) -> None:
+        host = host.strip().lower().rstrip(".")
+        if not host:
+            return
+        if self.on_revoke:
+            self.on_revoke(host)
+        self._send(client, {"type": "revoked", "host": host})
 
     def _handle_grant(self, client: socket.socket, host: str, decision: str) -> None:
         host = host.strip().lower().rstrip(".")
@@ -761,7 +803,9 @@ def listening_ports(pid: int) -> set[int]:
         for line in lines:
             fields = line.split()
             if len(fields) > _STATE and fields[_STATE] == "0A":  # TCP_LISTEN
-                ports.add(int(fields[1].rsplit(":", 1)[1], 16))
+                port = int(fields[1].rsplit(":", 1)[1], 16)
+                if port < EPHEMERAL_PORT_START:
+                    ports.add(port)
     return ports
 
 
@@ -863,6 +907,7 @@ class NetSession:
         github_token: str | None,
         cwd: str,
         on_always: Callable[[str], None],
+        on_remove_always: Callable[[str], None] | None = None,
         audit: bool = False,
         interactive: bool = True,
         prompter: Prompter | None = None,
@@ -871,6 +916,7 @@ class NetSession:
         self.profile = profile
         self.cwd = cwd
         self.on_always = on_always
+        self.on_remove_always = on_remove_always
         self.github_token = github_token
         self.audit = audit
         self.interactive = interactive
@@ -878,6 +924,8 @@ class NetSession:
         self.policy = NetPolicy(allow=allow, deny=deny)
         self.blocked: dict[str, int] = {}
         self.audited: dict[str, int] = {}
+        self.history: list[dict] = []
+        self._history_lock = threading.Lock()
 
         root = runtime_root()
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -899,7 +947,12 @@ class NetSession:
         if self.ca:
             self.ca.write_bundle(self.ca_bundle)
 
-        self.hub = ApprovalHub(self.host_dir / "approve.sock", self._describe, on_grant=self._grant)
+        self.hub = ApprovalHub(
+            self.host_dir / "approve.sock",
+            self._describe,
+            on_grant=self._grant,
+            on_revoke=self._revoke,
+        )
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(str(self.out_sock))
         self.server.listen(128)
@@ -975,6 +1028,8 @@ class NetSession:
         shutil.rmtree(self.shared_dir, ignore_errors=True)
 
     def _describe(self) -> dict:
+        with self._history_lock:
+            history = list(self.history)
         return {
             "id": self.id,
             "pid": os.getpid(),
@@ -983,6 +1038,11 @@ class NetSession:
             "approve": str(self.host_dir / "approve.sock"),
             "ports": {str(k): v for k, v in self.publisher.mapping.items()} if hasattr(self, "publisher") else {},
             "github": bool(self.github_token),
+            "audit": self.audit,
+            "allow": list(self.policy.allow),
+            "deny": list(self.policy.deny),
+            "grants": self.policy.active_grants(),
+            "history": history,
         }
 
     def _write_session_file(self) -> None:
@@ -1012,12 +1072,39 @@ class NetSession:
                 return
             threading.Thread(target=self._handle, args=(client,), daemon=True).start()
 
+    def _record_event(self, kind: str, host: str, port: int, source: str) -> None:
+        entry = {"ts": time.strftime("%H:%M:%S"), "kind": kind, "host": host, "port": port, "source": source}
+        with self._history_lock:
+            self.history.append(entry)
+            if len(self.history) > MAX_HISTORY:
+                del self.history[:-MAX_HISTORY]
+        self.hub.notify({"type": "event", **entry})
+
+    def _notify_rules(self) -> None:
+        self.hub.notify(
+            {
+                "type": "rules",
+                "allow": list(self.policy.allow),
+                "deny": list(self.policy.deny),
+                "grants": self.policy.active_grants(),
+            }
+        )
+
     def _grant(self, host: str, decision: str) -> None:
         self.policy.record(host, decision)
         if decision == "always":
             with contextlib.suppress(Exception):
                 self.on_always(host)
         self._log(f"grant {decision} {host}")
+        self._notify_rules()
+
+    def _revoke(self, host: str) -> None:
+        self.policy.revoke(host)
+        if self.on_remove_always:
+            with contextlib.suppress(Exception):
+                self.on_remove_always(host)
+        self._log(f"revoke {host}")
+        self._notify_rules()
 
     def _run_prompter(self, prompter: Prompter, ask_id: str, host: str, port: int) -> None:
         try:
@@ -1028,10 +1115,12 @@ class NetSession:
 
     def _authorize(self, host: str, port: int) -> tuple[bool, str]:
         decision = self.policy.decide(host)
+        source = "rule"
         if decision == "ask":
             if self.audit:
                 self.audited[host] = self.audited.get(host, 0) + 1
                 self._log(f"audit {host}:{port}")
+                self._record_event("audit", host, port, "audit")
                 return True, ""
             if self.hub.listening:
                 answer = self.hub.ask(host, port)
@@ -1040,7 +1129,10 @@ class NetSession:
                     with contextlib.suppress(Exception):
                         self.on_always(host)
                 decision = "deny" if answer == "deny" else "allow"
+                source = answer
                 why = "the user refused it, or did not answer"
+                if answer != "deny":
+                    self._notify_rules()
             else:
                 prompter = (
                     self.prompter
@@ -1050,6 +1142,7 @@ class NetSession:
                 if prompter is None:
                     self.policy.record(host, "deny")
                     decision = "deny"
+                    source = "no-client"
                     why = (
                         "not in the allowed hosts, and no approval client is available "
                         "(open Odesk, run `odev ai-net`, or allow it with `odev ai-net allow <host>`)"
@@ -1067,10 +1160,14 @@ class NetSession:
                         with contextlib.suppress(Exception):
                             self.on_always(host)
                     decision = "deny" if answer == "deny" else "allow"
+                    source = answer
                     why = "the user refused it, or did not answer"
+                    if answer != "deny":
+                        self._notify_rules()
         else:
             why = "denied by the configuration"
         self._log(f"{decision} {host}:{port}")
+        self._record_event(decision, host, port, source)
         if decision != "allow":
             self.blocked[host] = self.blocked.get(host, 0) + 1
         return decision == "allow", why

@@ -60,7 +60,8 @@ def test_listening_ports_reads_the_tcp_tables(tmp_path: Path, monkeypatch: pytes
     tables = {
         "tcp": header
         + "   0: 0100007F:1F85 00000000:0000 0A 0\n"  # 127.0.0.1:8069 listening
-        + "   1: 0100007F:1F85 0100007F:A000 01 0\n",  # an established connection
+        + "   1: 0100007F:1F85 0100007F:A000 01 0\n"  # an established connection
+        + "   2: 0100007F:93D7 00000000:0000 0A 0\n",  # 127.0.0.1:37847 ephemeral IPC (ignored)
         "tcp6": header + "   0: 00000000000000000000000000000000:1F88 00000000:0000 0A 0\n",  # [::]:8072
     }
     real_path = Path
@@ -243,3 +244,40 @@ def test_detect_local_prompter_precedence(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setenv("TMUX", "tmux-session,123,0")
     monkeypatch.setattr(netproxy.shutil, "which", lambda name: f"/usr/bin/{name}" if name == "tmux" else None)
     assert netproxy.detect_local_prompter() is netproxy._prompt_tmux
+
+
+def test_history_events_and_revoke(runtime_dir: Path) -> None:
+    removed: list[str] = []
+    session = netproxy.NetSession(
+        profile="perso",
+        allow=["allowed.example"],
+        deny=[],
+        github_token=None,
+        cwd="/w",
+        on_always=print,
+        on_remove_always=removed.append,
+        interactive=False,
+    )
+    try:
+        assert session._authorize("allowed.example", 443)[0] is True
+        assert session._authorize("blocked.example", 443)[0] is False
+        assert [e["kind"] for e in session.history] == ["allow", "deny"]
+
+        sock = socket.socket(socket.AF_UNIX)
+        sock.connect(str(session.host_dir / "approve.sock"))
+        lines = sock.makefile("r")
+        hello = json.loads(lines.readline())
+        assert hello["type"] == "hello"
+        assert [e["host"] for e in hello["history"]] == ["allowed.example", "blocked.example"]
+        assert hello["allow"] == ["allowed.example"]
+
+        sock.sendall((json.dumps({"type": "revoke", "host": "allowed.example"}) + "\n").encode())
+        seen_types: set[str] = set()
+        for _ in range(2):
+            seen_types.add(json.loads(lines.readline())["type"])
+        assert seen_types == {"rules", "revoked"}
+        assert removed == ["allowed.example"]
+        assert session.policy.decide("allowed.example") == "ask"
+        sock.close()
+    finally:
+        session.stop()
