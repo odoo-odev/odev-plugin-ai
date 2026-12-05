@@ -327,12 +327,15 @@ def extra_skill_repositories(config) -> list[str]:
     return repos
 
 
-def _refresh_repository(odev, repo: str, pull: bool):
+def _refresh_repository(odev, repo: str, pull: bool, branch: str | None = None):
     """Clone a skills repository, or pull it when `pull` is set and the clone already exists.
 
     Whether a pull is due is decided once by the caller and shared across repositories, so every
-    skill clone is refreshed together on the same daily schedule.
+    skill clone is refreshed together on the same daily schedule. A `branch` that is not the one
+    checked out is switched to right away, whatever the schedule says.
 
+    :param branch: Branch to install skills from, the default branch of the repository if `None`.
+        An unknown branch is reported and the clone stays on the one it is on.
     :return: A :class:`GitConnector` to the local clone.
     """
     from odev.common.connectors.git import GitConnector  # noqa: PLC0415
@@ -340,9 +343,20 @@ def _refresh_repository(odev, repo: str, pull: bool):
     git = GitConnector(repo, skills_clone_path(odev, repo))
 
     if not git.exists:
-        git.clone()
-    elif pull:
+        git.clone(revision=branch)
+        return git
+
+    switch = branch is not None and git.branch != branch
+
+    if pull or switch:
         git.fetch(detached=False)
+
+        if switch:
+            try:
+                git.checkout(branch)
+            except Exception as e:  # noqa: BLE001 - a wrong branch must not leave the agent without skills
+                logger.warning(f"Could not switch {repo!r} to branch {branch!r}, staying on {git.branch!r}: {e}")
+
         git.pull(force=True)
 
     return git
@@ -370,7 +384,7 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None)
         disabled = set(config.skills.disabled)
         wanted = set(required)
 
-        git = _refresh_repository(odev, SKILLS_REPO, pull)
+        git = _refresh_repository(odev, SKILLS_REPO, pull, config.skills.branch or None)
 
         skills = {name: path for name, path in _skills_in(git.path / "skills", disabled).items() if name in wanted}
 

@@ -75,6 +75,20 @@ class SkillsSection(Section):
         self.set("disabled", ",".join(value))
 
     @property
+    def branch(self) -> str:
+        """Branch of the built-in PS skills repository to install skills from.
+
+        Empty for the default branch of the repository. Handy to try skills that are not merged yet.
+
+            odev config skills.branch my-feature-branch
+        """
+        return self.get("branch", "")
+
+    @branch.setter
+    def branch(self, value: str):
+        self.set("branch", value.strip())
+
+    @property
     def repositories(self) -> list[str]:
         """Extra GitHub skill repositories to install from, each as ``organization/name``.
 
