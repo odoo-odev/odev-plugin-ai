@@ -198,6 +198,13 @@ class AICommandMixin:
         default=False,
     )
 
+    allow_customer_data = args.Flag(
+        aliases=["--allow-customer-data"],
+        description="Clone the database into the sandbox even if it appears to contain customer data "
+        "(for launchers like Odesk that already confirmed with the user).",
+        default=False,
+    )
+
     version = args.String(
         aliases=["-V", "--version"],
         description="""Launch the AI agent in the worktree directory of a specific Odoo version
@@ -425,6 +432,9 @@ class AICommandMixin:
             if self.args.yolo:
                 # YOLO: don't clone sensible data, but proceed
                 return False
+
+            if getattr(self.args, "allow_customer_data", False):
+                return True
 
             if not self.console.confirm(
                 f"Are you sure you want to proceed with AI operations on database '{database_name}'?",

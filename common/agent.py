@@ -683,7 +683,7 @@ class AgentCLI(OdevFrameworkMixin):
             if result.returncode == 0 and (token := result.stdout.strip()) and not self._github_token_malformed(token):
                 return token
 
-        if self.headless or self.config.ai.offer_github_access == "never":
+        if self.headless or self.console.bypass_prompt or self.config.ai.offer_github_access == "never":
             return None
 
         logger.info(
