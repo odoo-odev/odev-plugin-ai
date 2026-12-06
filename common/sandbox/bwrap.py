@@ -5,6 +5,7 @@ flags, env, and secrets injected via FD 3 to keep them out of `ps`), then
 hands off to the configured shell via `bash.run` for raw-TTY support.
 """
 
+import functools
 import os
 import shlex
 import shutil
@@ -67,6 +68,26 @@ def _check_bwrap_support() -> tuple[bool, str]:
         return False, f"Sandbox initialization failed: {stderr or str(e)}"
     else:
         return True, ""
+
+
+@functools.cache
+def _can_disable_userns() -> bool:
+    """Whether this bwrap (0.8+) can stop the sandbox from creating user namespaces of its own.
+
+    Inside one, the agent is root of a new namespace, which opens kernel interfaces (nftables,
+    mounts…) behind many local privilege escalations; nothing it runs needs one (Chrome is
+    started with --no-sandbox).
+    """
+    try:
+        subprocess.run(
+            ["bwrap", "--unshare-user", "--disable-userns", "--ro-bind", "/", "/", "true"],  # noqa: S607 - found on PATH, as in _check_bwrap_support
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return False
+    return True
 
 
 class BwrapSandbox(Sandbox):
@@ -260,6 +281,7 @@ class BwrapSandbox(Sandbox):
                 "--chdir",
                 cwd,
                 "--unshare-all",
+                *(["--unshare-user", "--disable-userns"] if _can_disable_userns() else []),
                 "--die-with-parent",
                 "--ro-bind-try",
                 str(host_home / ".local/share/claude"),

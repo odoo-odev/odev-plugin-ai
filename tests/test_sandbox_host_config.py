@@ -1,7 +1,9 @@
-"""Host configuration the sandbox can read but not change.
+"""Host configuration the sandbox can read but not change, and namespaces it cannot create.
 
 Git on the host runs the commands its global config names (``core.sshCommand``, ``core.pager``,
-aliases…): ``~/.gitconfig`` is readable in the sandbox, never writable.
+aliases…): ``~/.gitconfig`` is readable in the sandbox, never writable. A user namespace created
+inside the sandbox would open kernel interfaces behind many privilege escalations: bwrap stops it
+where it can.
 """
 
 from pathlib import Path
@@ -25,8 +27,9 @@ class _NoChrome:
         pass
 
 
-def _system_binds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
+def _system_binds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, disable_userns: bool) -> list[str]:
     monkeypatch.setattr(bwrap, "Chrome", _NoChrome)
+    monkeypatch.setattr(bwrap, "_can_disable_userns", lambda: disable_userns)
     monkeypatch.setattr(BwrapSandbox, "odev", None)
     sandbox = BwrapSandbox.__new__(BwrapSandbox)
     sandbox._add_runtime_binds = lambda cmd: None
@@ -36,11 +39,22 @@ def _system_binds(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[str]:
 
 
 def test_bwrap_binds_the_global_git_config_read_only(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    cmd = _system_binds(monkeypatch, tmp_path)
+    cmd = _system_binds(monkeypatch, tmp_path, disable_userns=False)
     gitconfig = str(tmp_path / "home" / ".gitconfig")
 
     assert cmd[cmd.index(gitconfig) - 1] == "--ro-bind-try"
     assert [i for i, a in enumerate(cmd) if a == gitconfig] == [cmd.index(gitconfig), cmd.index(gitconfig) + 1]
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_bwrap_stops_nested_user_namespaces_where_it_can(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, supported: bool
+) -> None:
+    cmd = _system_binds(monkeypatch, tmp_path, disable_userns=supported)
+
+    assert ("--disable-userns" in cmd) is supported
+    if supported:
+        assert cmd.index("--unshare-user") < cmd.index("--disable-userns")
 
 
 def test_seatbelt_denies_writes_to_the_global_git_config(tmp_path: Path) -> None:
