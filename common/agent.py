@@ -95,9 +95,9 @@ class AgentCLI(OdevFrameworkMixin):
             # Skills are symlinked into the agents' config dirs from this clone
             skills_clone_path(self.odev),
         ]
-        agent_files = [
-            host_home / ".gitconfig",
-        ]
+        # ~/.gitconfig is not one of them: git on the host runs what it names (core.sshCommand,
+        # core.pager, aliases…), so the sandbox reads it only (see the sandbox backends).
+        agent_files: list[Path] = []
 
         agent_dirs.extend(host_home / d for d in self.handler.get_config_dirs())
         agent_files.extend(host_home / f for f in self.handler.get_config_files())

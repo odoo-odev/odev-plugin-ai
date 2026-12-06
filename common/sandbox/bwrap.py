@@ -239,6 +239,10 @@ class BwrapSandbox(Sandbox):
                 "--ro-bind-try",
                 "/etc/mime.types",
                 "/etc/mime.types",
+                # Read-only: git on the host runs the commands it names (core.sshCommand…).
+                "--ro-bind-try",
+                str(host_home / ".gitconfig"),
+                str(host_home / ".gitconfig"),
                 "--ro-bind-try",
                 str(host_home / ".npm-global"),
                 str(host_home / ".npm-global"),

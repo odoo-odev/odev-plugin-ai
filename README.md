@@ -67,8 +67,9 @@ select your preferred LLM provider and enter the corresponding API key.
 
 The plugin adds standalone commands and enhances three existing `odev` commands with an `--ai` flag. All of them
 launch a CLI AI agent sandboxed with `bwrap` (or `sandbox-exec` on macOS), pre-loaded with the relevant
-[skills](#skills). Inside the sandbox, `.git/hooks`, `.git/config` and worktree `.git` pointers are mounted read-only
-to protect the host, and Odesk's own config/storage directories are masked.
+[skills](#skills). Inside the sandbox, `.git/hooks`, `.git/config`, worktree `.git` pointers and `commondir` files, and
+the global `~/.gitconfig` are mounted read-only to protect the host (git there runs the commands they name), and Odesk's
+own config/storage directories are masked.
 
 | Command | Description |
 | --- | --- |
