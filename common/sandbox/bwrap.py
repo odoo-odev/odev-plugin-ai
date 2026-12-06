@@ -243,7 +243,6 @@ class BwrapSandbox(Sandbox):
                 "--chdir",
                 cwd,
                 "--unshare-all",
-                "--share-net",
                 "--die-with-parent",
                 "--ro-bind-try",
                 str(host_home / ".local/share/claude"),
@@ -373,6 +372,13 @@ class BwrapSandbox(Sandbox):
 
         self._prepare_odev_config(spec.playground, host_home)
         self._add_system_binds(cmd, host_home, spec.sandbox_tmp, spec.cwd, spec.odoo_filestore)
+        if spec.net is None:
+            cmd.append("--share-net")
+        else:
+            # A network namespace of its own: the relay in front of the agent, through the
+            # sockets of this folder, is its only way out (see common.netproxy).
+            cmd.extend(["--bind", str(spec.net.shared_dir), str(spec.net.shared_dir)])
+            cmd.extend(["--info-fd", "4"])
 
         # Postgres socket exposure (proxy_dir is created and populated by PostgresSandbox)
         if spec.pg_process is not None:
@@ -429,6 +435,9 @@ class BwrapSandbox(Sandbox):
                 cmd_str = " ".join(shlex.quote(str(x)) for x in cmd[1:])
                 # We use FD 3 for the arguments.
                 full_cmd = f"bwrap --args 3 {cmd_str} 3<{shlex.quote(f.name)}"
+                if spec.net is not None:
+                    # bwrap writes the sandbox's pid there: the proxy reads its listening ports.
+                    full_cmd += f" 4>{shlex.quote(str(spec.net.info_file))}"
                 logger.debug(f"Running sandbox command: {full_cmd}")
 
                 bash.run(full_cmd)
