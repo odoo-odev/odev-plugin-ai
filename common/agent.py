@@ -370,7 +370,8 @@ class AgentCLI(OdevFrameworkMixin):
         repo_path = getattr(getattr(self.config, "odev", None), "repo_path", None)
         cwd_org = detect_github_org(cwd, repo_path=repo_path)
         token = self._get_github_token(org=cwd_org) if shutil.which("gh") else None
-        token_for_org = self._make_github_token_resolver(cwd_org, token) if shutil.which("gh") else None
+        org_tokens = self._stored_github_tokens() if shutil.which("gh") else {}
+        token_for_org = self._make_github_token_resolver(cwd_org, token, org_tokens) if shutil.which("gh") else None
         profile = self.profile
         audit = mode == "audit"
         session = NetSession(
@@ -386,16 +387,16 @@ class AgentCLI(OdevFrameworkMixin):
             interactive=not self.headless,
         )
         scope_label = f"org {cwd_org}" if cwd_org else (f"profile {profile}" if profile else "")
+        kept = self._kept_github_tokens_label(token, org_tokens)
         if audit:
             logger.info(
                 f"Network audit{f' ({scope_label})' if scope_label else ''}: "
-                f"{'GitHub token kept on the host, ' if token else ''}all hosts pass and extra ones are logged."
+                f"{kept}all hosts pass and extra ones are logged."
             )
         else:
             logger.info(
                 f"Network filtered{f' ({scope_label})' if scope_label else ''}: "
-                f"{'GitHub token kept on the host, ' if token else ''}"
-                "other hosts are asked about via Odesk, desktop notification, tmux, or `odev ai-net`."
+                f"{kept}other hosts are asked about via Odesk, desktop notification, tmux, or `odev ai-net`."
             )
         return session
 
@@ -409,25 +410,56 @@ class AgentCLI(OdevFrameworkMixin):
             logger.debug(f"Could not retrieve GitHub secret for {scope}: {e}")
         return None
 
-    def _make_github_token_resolver(self, cwd_org: str | None, fallback: str | None):
-        """Return a cached resolver picking ``api:<org>`` -> ``api:<cwd_org>`` -> ``api:<profile>`` -> ``api``."""
-        cache: dict[str | None, str | None] = {}
+    def _stored_github_tokens(self) -> dict[str, str]:
+        """Read every stored ``api:<org>`` token (orgs and profiles), keyed by lowercase name.
+
+        Read here, in the main thread, once per session: the proxy picks a token from its own
+        threads, where odev's store cannot be queried (a query installs signal handlers, which
+        Python allows in the main thread only). A token saved during a session is used by the next.
+        """
+        try:
+            rows = self.store.secrets.database.query(
+                f"SELECT DISTINCT scope FROM {self.store.secrets.name} "
+                f"WHERE name = '{GITHUB_DOMAIN}' AND scope LIKE 'api:%'"
+            )
+        except Exception as e:  # noqa: BLE001 - the store may raise anything, the tokens are optional
+            logger.debug(f"Could not list the stored GitHub tokens: {e}")
+            return {}
+
+        tokens: dict[str, str] = {}
+        unreadable: list[str] = []
+        for (scope,) in rows if isinstance(rows, list) else []:
+            name = scope.removeprefix("api:").lower()
+            if token := self._stored_github_token(scope):
+                tokens[name] = token
+            else:
+                unreadable.append(name)
+        if unreadable:
+            logger.warning(
+                f"The GitHub token of {', '.join(sorted(unreadable))} could not be read: the agent works without it. "
+                "Save it again with `odev ai-token set <org>` or in Odesk."
+            )
+        return tokens
+
+    @staticmethod
+    def _kept_github_tokens_label(token: str | None, org_tokens: dict[str, str]) -> str:
+        """Say which GitHub tokens the proxy keeps on the host, for the line opening the session."""
+        if org_tokens:
+            return f"GitHub tokens of {', '.join(sorted(org_tokens))} kept on the host, "
+        return "GitHub token kept on the host, " if token else ""
+
+    def _make_github_token_resolver(self, cwd_org: str | None, fallback: str | None, org_tokens: dict[str, str]):
+        """Return a resolver picking ``api:<org>`` -> ``api:<cwd_org>`` -> ``api:<profile>`` -> ``api``.
+
+        It never reads the store: the proxy calls it from its own threads (see `_stored_github_tokens`).
+        """
+        default = self._stored_github_token("api") or fallback
 
         def resolve(org: str | None) -> str | None:
-            key = org.lower() if org else None
-            if key in cache:
-                return cache[key]
-            candidates = [
-                *(f"api:{o}" for o in (key, cwd_org, self.profile) if o),
-                "api",
-            ]
-            found = None
-            for scope in dict.fromkeys(candidates):
-                if tok := self._stored_github_token(scope):
-                    found = tok
-                    break
-            cache[key] = found or fallback
-            return cache[key]
+            for name in (org, cwd_org, self.profile):
+                if name and (token := org_tokens.get(name.lower())):
+                    return token
+            return default
 
         return resolve
 

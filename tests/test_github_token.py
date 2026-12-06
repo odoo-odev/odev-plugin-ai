@@ -5,7 +5,9 @@ GitHub: `gh` fails locally on every call, GitHub never answers 401, so the token
 kept forever.
 """
 
+import signal
 import subprocess
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -89,3 +91,71 @@ def test_malformed_gh_login_token_is_not_used(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(agent_module.subprocess, "run", _gh_auth_token(PASTED_LOG))
 
     assert AgentCLI._get_github_token(_agent(_Secrets(""))) is None
+
+
+class _Vault:
+    """A secret store that, like odev's, can only be read from the main thread."""
+
+    name = "secrets"
+
+    def __init__(self, tokens: dict[str, str]) -> None:
+        self.tokens = tokens
+        self.database = SimpleNamespace(query=self._query)
+
+    def _query(self, sql: str) -> list[tuple[str]]:
+        signal.signal(signal.SIGINT, signal.getsignal(signal.SIGINT))  # what odev's queries do
+        return [(scope,) for scope in self.tokens if scope.startswith("api:")]
+
+    def get(self, key, scope="", **kwargs) -> SimpleNamespace:
+        signal.signal(signal.SIGINT, signal.getsignal(signal.SIGINT))
+        return SimpleNamespace(password=self.tokens.get(scope, ""))
+
+
+def _net_agent(vault: _Vault, profile: str | None = None) -> SimpleNamespace:
+    agent = SimpleNamespace(store=SimpleNamespace(secrets=vault), profile=profile)
+    agent._github_token_malformed = AgentCLI._github_token_malformed
+    agent._stored_github_token = lambda scope: AgentCLI._stored_github_token(agent, scope)
+    return agent
+
+
+def _resolve_in_thread(resolve, org: str | None) -> str | None:
+    result: list[str | None] = []
+    thread = threading.Thread(target=lambda: result.append(resolve(org)))
+    thread.start()
+    thread.join()
+    return result[0]
+
+
+def test_org_tokens_reach_the_proxy_threads() -> None:
+    vault = _Vault({"api:odoo-ps": "tok-ps", "api:odoo-odev": "tok-odev", "api": "tok-default"})
+    agent = _net_agent(vault)
+    tokens = AgentCLI._stored_github_tokens(agent)
+    resolve = AgentCLI._make_github_token_resolver(agent, None, None, tokens)
+
+    assert tokens == {"odoo-ps": "tok-ps", "odoo-odev": "tok-odev"}
+    assert _resolve_in_thread(resolve, "odoo-ps") == "tok-ps"
+    assert _resolve_in_thread(resolve, "Odoo-Odev") == "tok-odev"
+    assert _resolve_in_thread(resolve, "someone-else") == "tok-default"
+    assert _resolve_in_thread(resolve, None) == "tok-default"
+
+
+def test_resolver_falls_back_on_the_folder_org_then_the_profile() -> None:
+    agent = _net_agent(_Vault({}), profile="work")
+    tokens = {"odoo-odev": "tok-odev", "work": "tok-work"}
+
+    assert AgentCLI._make_github_token_resolver(agent, "odoo-odev", None, tokens)("other") == "tok-odev"
+    assert AgentCLI._make_github_token_resolver(agent, None, "tok-gh", tokens)("other") == "tok-work"
+    assert AgentCLI._make_github_token_resolver(agent, None, "tok-gh", {})("other") == "tok-gh"
+
+
+def test_unreadable_token_is_said(caplog: pytest.LogCaptureFixture) -> None:
+    agent = _net_agent(_Vault({"api:odoo-ps": "", "api:odoo-odev": "tok-odev"}))
+
+    assert AgentCLI._stored_github_tokens(agent) == {"odoo-odev": "tok-odev"}
+    assert "odoo-ps could not be read" in caplog.text
+
+
+def test_kept_tokens_label() -> None:
+    assert AgentCLI._kept_github_tokens_label(None, {"b": "1", "a": "2"}) == "GitHub tokens of a, b kept on the host, "
+    assert AgentCLI._kept_github_tokens_label("tok", {}) == "GitHub token kept on the host, "
+    assert AgentCLI._kept_github_tokens_label(None, {}) == ""

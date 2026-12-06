@@ -187,8 +187,9 @@ and finally the default one (`api`). Create it as a fine-grained personal access
 (<https://github.com/settings/personal-access-tokens/new>) with the organisation as resource owner, a short
 expiration, only the repositories the agent works on, and only these permissions: Contents (read-only), Pull requests
 (read and write), Actions (read-only) and Commit statuses (read-only). Avoid classic tokens: they reach every
-repository of your account. Only stored tokens are used while the agent runs; odev offers to store the one of
-the working folder's organisation when the session starts.
+repository of your account. Only stored tokens are used while the agent runs, all read when the session starts:
+a token stored or replaced during a session is used from the next one, and one that cannot be read is reported then.
+odev offers to store the one of the working folder's organisation when the session starts.
 
 Store, check or forget the token of an organisation at any time (the token is read on stdin, never from the
 arguments; Odesk uses this too):
