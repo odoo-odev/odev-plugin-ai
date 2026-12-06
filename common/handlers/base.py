@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 from pathlib import Path
+from typing import ClassVar
 
 from odev.common.logging import logging
 
@@ -64,6 +65,9 @@ class BaseAgentHandler:
     An agent that signs in with its own GitHub account must not get it: it would take the token
     over its login, and fail when the token lacks the rights the agent needs.
     """
+
+    #: Environment variables this agent's CLI needs inside the sandbox, on top of the common ones.
+    agent_env: ClassVar[dict[str, str]] = {}
 
     #: The flag adding text to the system prompt of this agent, if it has one. The note
     #: on the sandbox goes there when it can: it then reaches a session started without

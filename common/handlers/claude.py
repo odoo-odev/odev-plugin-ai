@@ -39,6 +39,10 @@ compared against names that were built by something else.
 
 class ClaudeHandler(BaseAgentHandler):
     system_prompt_flag = "--append-system-prompt"
+    # The folders the user opened next to the main one come in through --add-dir, whose
+    # CLAUDE.md Claude Code skips unless told otherwise: the rules of such a repository
+    # would then hold only when the session happens to start in it.
+    agent_env = {"CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1"}
 
     def get_config_dirs(self):
         return [".claude", ".config/claude"]

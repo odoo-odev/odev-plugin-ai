@@ -311,7 +311,7 @@ class AgentCLI(OdevFrameworkMixin):
             agent_cmd.extend(system_prompt_args)
 
             sandbox_path = self._build_sandbox_path(active_venv_path, host_home)
-            env = {**self._build_env(host_home, sandbox_path, database), **mcp_setup.env}
+            env = {**self._build_env(host_home, sandbox_path, database), **self.handler.agent_env, **mcp_setup.env}
             if net:
                 # The token stays with the proxy, on the host: the sandbox gets a placeholder,
                 # unless the handler signs in with its own GitHub account (Copilot).
