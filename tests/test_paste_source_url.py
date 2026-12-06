@@ -67,3 +67,30 @@ def test_source_note():
     assert paste.source_note(None) == ""
     assert paste.source_note(TASK).startswith(f"Task: 4567890 ({TASK}).")
     assert paste.source_note("https://example.com/page") == "Copied from: https://example.com/page"
+
+
+# What a copy out of Odoo's editor puts beside its HTML: Chromium pickles the custom types in
+# UTF-16, Firefox prefixes each with its length; the mark has to be found through both.
+CHROMIUM_ODOO = b"\x40\x00\x00\x00\x01\x00\x00\x00" + "application/vnd.odoo.odoo-editor".encode("utf-16-le")
+FIREFOX_ODOO = b"\x00\x00\x00\x01\x00\x00\x00\x40" + "application/vnd.odoo.odoo-editor".encode("utf-16-be")
+
+
+def test_odoo_copy_chromium(monkeypatch):
+    monkeypatch.setattr(paste.subprocess, "run", clipboard({"chromium/x-web-custom-data": CHROMIUM_ODOO}))
+    assert paste.clipboard_is_odoo_copy()
+
+
+def test_odoo_copy_firefox(monkeypatch):
+    monkeypatch.setattr(paste.subprocess, "run", clipboard({"application/x-moz-custom-clipdata": FIREFOX_ODOO}))
+    assert paste.clipboard_is_odoo_copy()
+
+
+def test_other_page_custom_data(monkeypatch):
+    other = "text/x-other-editor".encode("utf-16-le")
+    monkeypatch.setattr(paste.subprocess, "run", clipboard({"chromium/x-web-custom-data": other}))
+    assert not paste.clipboard_is_odoo_copy()
+
+
+def test_no_custom_data(monkeypatch):
+    monkeypatch.setattr(paste.subprocess, "run", clipboard({"text/html": b"<p>task</p>"}))
+    assert not paste.clipboard_is_odoo_copy()

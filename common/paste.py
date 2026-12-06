@@ -250,6 +250,37 @@ def source_note(url: str | None) -> str:
     return f"Copied from: {url}"
 
 
+ODOO_EDITOR_MARK = b"vnd.odoo.odoo-editor"
+"""Type Odoo's html editor files its own copy under, inside the browser's custom data."""
+
+CUSTOM_DATA_TYPES = ("chromium/x-web-custom-data", "application/x-moz-custom-clipdata")
+"""Clipboard flavours a page's own copy data rides in: Chromium's, Firefox's."""
+
+
+def clipboard_is_odoo_copy() -> bool:
+    """Return whether the clipboard holds a copy made in an Odoo html editor, such as a task.
+
+    Odoo's editor adds its own type to what it copies, and the browser carries it in a
+    custom-data flavour next to the HTML: Chromium writes it in UTF-16, Firefox with
+    length prefixes, so the NUL bytes are dropped before looking for the mark. A missing
+    tool or flavour only means no: this decides whether to wait for the copy, nothing more.
+    """
+    for mimetype in CUSTOM_DATA_TYPES:
+        for command in (
+            ["wl-paste", "--no-newline", "--type", mimetype],
+            ["xclip", "-selection", "clipboard", "-o", "-t", mimetype],
+        ):
+            try:
+                result = subprocess.run(command, capture_output=True, check=True, timeout=5)  # noqa: S603 - fixed argv
+            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                continue
+
+            if ODOO_EDITOR_MARK in result.stdout.replace(b"\x00", b""):
+                return True
+
+    return False
+
+
 def _to_text(content: str) -> str:
     """Return the clipboard content as text, images kept as links.
 

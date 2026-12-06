@@ -9,6 +9,7 @@ from odev.common.logging import logging
 from odev.plugins.odev_plugin_ai.common.mixins import AICommandMixin
 from odev.plugins.odev_plugin_ai.common.paste import (
     PasteError,
+    clipboard_is_odoo_copy,
     read_clipboard_source_url,
     read_pasted_prompt,
     source_note,
@@ -102,7 +103,11 @@ class AICommand(DatabaseCommand, AICommandMixin):
             # Wait for the copy before reading: the clipboard is read once, now, so
             # whatever is on it has to be there first. Pressing Enter is the signal that
             # it is - the developer copies the description, comes back and hits Enter.
-            self.console.input("Copy what you want to send, then press Enter to read it from the clipboard...")
+            # A copy made in Odoo's editor (a task) is the one this is for, already there:
+            # it is read at once, which also spares Odesk's users a keypress in a terminal.
+            odoo_copy = clipboard_is_odoo_copy()
+            if not odoo_copy:
+                self.console.input("Copy what you want to send, then press Enter to read it from the clipboard...")
             try:
                 pasted = read_pasted_prompt()
             except PasteError as error:
@@ -111,6 +116,9 @@ class AICommand(DatabaseCommand, AICommandMixin):
             # The page it was copied on: kept for a command that takes more from it (the
             # Ps-Tools task an analysis is delivered to), and told to the agent below.
             self.pasted_source_url = read_clipboard_source_url()
+            if odoo_copy:
+                source = f" ({self.pasted_source_url})" if self.pasted_source_url else ""
+                logger.info(f"Read the Odoo description you copied{source}.")
 
         prompt = " ".join(prompt_parts)
 
