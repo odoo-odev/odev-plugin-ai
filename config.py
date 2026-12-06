@@ -6,6 +6,25 @@ from odev.common.config import Section
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 """How a refresh date is written to the config file, matching odev's own sections."""
 
+DEFAULT_NET_ALLOW = (
+    "anthropic.com",
+    "*.anthropic.com",
+    "claude.ai",
+    "*.claude.ai",
+    "claude.com",
+    "*.claude.com",
+    "github.com",
+    "*.github.com",
+    "*.githubusercontent.com",
+    "pypi.org",
+    "files.pythonhosted.org",
+    "registry.npmjs.org",
+    "crates.io",
+    "index.crates.io",
+    "static.crates.io",
+)
+"""Hosts every profile reaches without asking, unless ``ai.net_allow`` says otherwise."""
+
 
 class AiSection(Section):
     _name = "ai"
@@ -103,6 +122,61 @@ class AiSection(Section):
             return False
 
         return datetime.now() >= self.get_update_date(cli) + timedelta(days=self.update_interval)
+
+    @property
+    def net_filter(self) -> str:
+        """Whether the sandbox reaches the internet only through odev's proxy ('on', 'audit' or 'off').
+
+        On, the agent only reaches the hosts of `ai.net_allow` (and of
+        `ai.net_allow_<profile>`); any other host is asked about (via Odesk, a tmux popup,
+        a desktop notification or `odev ai-net`), and refused when nobody answers.
+        In audit mode, every host passes and extra hosts are reported at the end of the session.
+        The GitHub token of the profile stays on the host. Linux only.
+        """
+        return self.get("net_filter", "off")
+
+    @net_filter.setter
+    def net_filter(self, value: str):
+        if value not in ("on", "audit", "off"):
+            raise ValueError(f"'ai.net_filter' must be 'on', 'audit' or 'off', got {value!r}")
+
+        self.set("net_filter", value)
+
+    @property
+    def net_allow(self) -> str:
+        """Hosts every profile reaches without asking, comma-separated (`*.odoo.com` allowed)."""
+        return self.get("net_allow", ",".join(DEFAULT_NET_ALLOW))
+
+    @net_allow.setter
+    def net_allow(self, value: str):
+        self.set("net_allow", value)
+
+    def net_patterns(self, kind: str, profile: str | None) -> list[str]:
+        """Return the ``allow`` or ``deny`` host patterns of a profile, the shared ones first.
+
+        A method and not a property: ``Config.fill_defaults`` writes every property back.
+        """
+        shared = self.net_allow if kind == "allow" else self.get("net_deny", "")
+        own = self.get(f"net_{kind}_{profile}", "") if profile else ""
+        return [p.strip() for p in f"{shared},{own}".split(",") if p.strip()]
+
+    def add_net_allow(self, host: str, profile: str | None) -> None:
+        """Allow a host for good, for the profile when there is one."""
+        key = f"net_allow_{profile}" if profile else "net_allow"
+        current = self.get(key, "") if profile else self.net_allow
+        if host not in current.split(","):
+            self.set(key, f"{current},{host}".strip(","))
+
+    def remove_net_allow(self, host: str, profile: str | None) -> None:
+        """Remove a host from the allowed list (profile's own list and shared list)."""
+        host = host.strip().lower()
+        keys = [f"net_allow_{profile}", "net_allow"] if profile else ["net_allow"]
+        for key in keys:
+            raw = self.get(key, "") if key != "net_allow" else self.net_allow
+            items = [p.strip() for p in raw.split(",") if p.strip()]
+            kept = [p for p in items if p.lower() != host]
+            if len(kept) != len(items):
+                self.set(key, ",".join(kept))
 
     @property
     def gh_tip_shown(self) -> str:

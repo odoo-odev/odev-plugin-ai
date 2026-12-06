@@ -46,7 +46,7 @@ following tools must be installed on your host system:
 -   **Rust (rustup)**: optional, to work on Rust projects (cargo, rustc, rustfmt, clippy). `~/.rustup` and
     `~/.cargo/bin` are bound **read-only**; the agent can build in its workspace but cannot alter the toolchain.
     Cargo's home is a separate cache (`~/.cache/odev-ai/cargo`), so `~/.cargo/config.toml` and registry tokens
-    (`credentials.toml`) are never exposed.
+    (`credentials.toml`) are never exposed. Crates are downloaded from crates.io, which the network proxy allows.
 -   **Node.js & npm (npx)**: Essential for automatic browser provisioning (Chrome) during tour tests and AI-driven UI
     validation.
     ```bash
@@ -77,6 +77,8 @@ to protect the host, and Odesk's own config/storage directories are masked.
 | `odev test --ai [<database>]` | Run Odoo tests and let the agent fix the failures, following the rules in the `test_skill`. |
 | `odev ai-scan [<paths>...] [--format text\|json]` | Scan folders and files for secrets with gitleaks; see [Secret scan](#secret-scan). |
 | `odev pre-commit --ai [--run]` | Run `pre-commit` checks and let the agent fix the reported issues, then commit the fixes. `--run` runs the checks without the agent. |
+| `odev ai-net [allow\|status]` | Watch and approve network requests from running sandboxes when `ai.net_filter` is `on`; see [Network filter and GitHub tokens](#network-filter-and-github-tokens). |
+| `odev ai-token <set\|status\|check\|remove> <org>` | Store (via stdin), inspect, audit or remove the per-organisation GitHub token held by the host proxy. |
 
 ### Common options
 
@@ -95,6 +97,7 @@ These options are shared by every AI command above (and by the commands that oth
 | `-d`, `--dirs <dirs>` | Comma-separated list of extra directories to mount read-write in the sandbox. |
 | `--sandbox` | Force the agent to run in a throwaway playground instead of the current directory. |
 | `-V`, `--version <version>` | Launch the agent in the worktree of a specific Odoo version (e.g. `17.0`, `saas-17.2`, `master`) instead of a database's repository. The worktree is created and updated automatically, and the version's own skills are loaded. |
+| `--profile <name>` | Profile name used to scope network allow-lists (`ai.net_allow_<profile>`) and fallback GitHub token lookup (`api:<profile>`). |
 
 ## Secret scan
 
@@ -145,7 +148,7 @@ drop them for good. Skills you installed yourself and skills coming from another
 
 ## MCP servers
 
-MCP servers are configured per folder in `~/.config/odev/ai-mcp.json` (Odev Desk writes it from a project's settings),
+MCP servers are configured per folder in `~/.config/odev/ai-mcp.json` (Odesk writes it from a project's settings),
 and handed to whichever agent runs in that folder or under it — Claude (`--mcp-config`), Copilot
 (`--additional-mcp-config`), opencode (`OPENCODE_CONFIG`) and Antigravity (a merged copy of its `mcp_config.json`, Linux
 only):
@@ -165,6 +168,33 @@ A folder's servers also serve its sub-folders; on a name both have, the deeper f
 `.mcp.json` is never read: what the agent may start or reach is your choice, not that of a repository someone else wrote.
 `${VAR}` is replaced from your environment; the servers run inside the sandbox, so a token given that way is readable by
 the agent, like the one handed to `gh`.
+
+## Network filter and GitHub tokens
+
+With `odev config ai.net_filter on` (Linux only), the sandbox has no network of its own: everything goes through a
+proxy running on your machine. Only the hosts of `ai.net_allow` (and `ai.net_allow_<profile>`) pass; any other host is
+asked about through Odesk, a tmux popup, a desktop notification or `odev ai-net`, and refused when nobody answers.
+`audit` lets everything through and lists the extra hosts at the end of the session.
+
+When `gh` is installed, the proxy also holds the GitHub token: the sandbox only sees a placeholder, and the proxy puts
+the real token on requests to `github.com` and `api.github.com`. The token is chosen by the organisation of the
+repository the request targets (`api:<org>`), then by the organisation of the working folder, the profile (`api:<profile>`)
+and finally the default one (`api`). Create it as a fine-grained personal access token
+(<https://github.com/settings/personal-access-tokens/new>) with the organisation as resource owner, a short
+expiration, only the repositories the agent works on, and only these permissions: Contents (read-only), Pull requests
+(read and write), Actions (read-only) and Commit statuses (read-only). Avoid classic tokens: they reach every
+repository of your account. Only stored tokens are used while the agent runs; odev offers to store the one of
+the working folder's organisation when the session starts.
+
+Store, check or forget the token of an organisation at any time (the token is read on stdin, never from the
+arguments; Odesk uses this too):
+
+```sh
+echo "$TOKEN" | odev ai-token set my-org
+odev ai-token status my-org   # stored | missing
+odev ai-token check my-org    # ok, or why the token is wider than the agent needs
+odev ai-token remove my-org
+```
 
 ## RTK (Rust Token Killer) Integration
 

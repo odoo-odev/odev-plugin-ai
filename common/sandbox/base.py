@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from odev.common import string
 from odev.common.console import console
@@ -27,6 +28,9 @@ from odev.common.odoobin import odoo_repositories
 from odev.common.python import PythonEnv
 from odev.common.version import OdooVersion
 
+
+if TYPE_CHECKING:
+    from odev.plugins.odev_plugin_ai.common.netproxy import NetSession
 
 logger = logging.getLogger(__name__)
 
@@ -229,6 +233,8 @@ class ExecutionSpec:
     mcp_servers: dict | None = None
     keep_db: Callable[[], None] | None = None
     """Saves the session's database to the host; run while the ephemeral cluster is still up."""
+    net: "NetSession | None" = None
+    """The proxy the sandbox reaches the internet through; None keeps the host's network."""
 
 
 class Sandbox(OdevFrameworkMixin, ABC):
