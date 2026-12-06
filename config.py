@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from odev.common.config import Section
 
@@ -6,27 +7,10 @@ from odev.common.config import Section
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 """How a refresh date is written to the config file, matching odev's own sections."""
 
-DEFAULT_NET_ALLOW = (
-    "anthropic.com",
-    "*.anthropic.com",
-    "claude.ai",
-    "*.claude.ai",
-    "claude.com",
-    "*.claude.com",
-    "github.com",
-    "*.github.com",
-    "*.githubusercontent.com",
-    "githubcopilot.com",
-    "*.githubcopilot.com",
-    "*.googleapis.com",
-    "*.gstatic.com",
-    "*.googleusercontent.com",
-    "pypi.org",
-    "files.pythonhosted.org",
-    "registry.npmjs.org",
-    "crates.io",
-    "index.crates.io",
-    "static.crates.io",
+DEFAULT_NET_ALLOW = tuple(
+    line.strip()
+    for line in (Path(__file__).with_name("net_allow_defaults.txt")).read_text().splitlines()
+    if line.strip() and not line.startswith("#")
 )
 """Hosts every profile reaches without asking, unless ``ai.net_allow`` says otherwise."""
 
