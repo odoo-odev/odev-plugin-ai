@@ -57,6 +57,8 @@ def _serve_out(port: int, out_sock: str) -> None:
     server = socket.create_server(("127.0.0.1", port), reuse_port=False)
     while True:
         client, _ = server.accept()
+        with contextlib.suppress(OSError):
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
         def handle(client: socket.socket = client) -> None:
             upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

@@ -161,6 +161,14 @@ def runtime_root() -> Path:
 # --- plumbing ----------------------------------------------------------------
 
 
+def _tune_tcp(sock: socket.socket) -> None:
+    """Enable TCP_NODELAY and SO_KEEPALIVE so long-lived HTTP/2 streams stay responsive."""
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    with contextlib.suppress(OSError):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+
+
 def _pipe(src: socket.socket, dst: socket.socket, half_close: bool = True) -> None:
     """Copy bytes from ``src`` to ``dst`` until EOF or an error."""
     try:
@@ -1264,8 +1272,16 @@ class NetSession:
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             self._github(client, host)
             return
-        upstream = socket.create_connection((host, port), timeout=15)
+        try:
+            upstream = socket.create_connection((host, port), timeout=15)
+        except OSError as e:
+            self._log(f"connect-error {host}:{port} {e!r}")
+            with contextlib.suppress(OSError):
+                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            client.close()
+            return
         upstream.settimeout(None)
+        _tune_tcp(upstream)
         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         if rest:
             upstream.sendall(rest)
