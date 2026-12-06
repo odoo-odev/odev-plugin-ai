@@ -24,6 +24,7 @@ from odev.common.odoobin import OdoobinProcess
 from odev.common.version import OdooVersion
 
 from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
+from odev.plugins.odev_plugin_ai.common.agents_md import ensure_agents_md
 from odev.plugins.odev_plugin_ai.common.handlers.base import which_agent
 from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
 from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report
@@ -700,6 +701,7 @@ class AICommandMixin:
         agent = self.get_ai_agent()
 
         agent.handler.ensure_skills_discoverable()
+        ensure_agents_md()
         ensure_skills(
             self.odev,
             self.config,
