@@ -146,6 +146,11 @@ class AgentCLI(OdevFrameworkMixin):
         }
         if database:
             env["PGDATABASE"] = database
+        if (host_home / ".rustup").is_dir():
+            # The toolchain is read-only. Cargo's home is a cache of its own, never ~/.cargo,
+            # which can hold registry tokens (credentials.toml) the agent has no use for.
+            env["RUSTUP_HOME"] = str(host_home / ".rustup")
+            env["CARGO_HOME"] = str(host_home / ".cache" / "odev-ai" / "cargo")
         return env
 
     def _build_sandbox_path(self, active_venv_path: Path | None, host_home: Path) -> str:
@@ -165,6 +170,8 @@ class AgentCLI(OdevFrameworkMixin):
             [
                 str(host_home / ".npm-global" / "bin"),
                 str(host_home / ".local" / "bin"),
+                # cargo, rustc, rustfmt, clippy-driver: rustup's proxies, bound read-only
+                str(host_home / ".cargo" / "bin"),
             ]
         )
         if sys.platform == "darwin":
@@ -382,6 +389,12 @@ class AgentCLI(OdevFrameworkMixin):
                 "You have been granted access to a private, isolated filesystem sandbox and an empty, "
                 "ephemeral PostgreSQL cluster. Use 'psql' to work directly with it."
             )
+
+        lines.append(
+            "Git hooks (`.git/hooks`) and repository configs (`.git/config`) are mounted read-only "
+            "to protect the host: `git commit` and `git checkout` work normally, and to run linters "
+            "without installing hooks use `pre-commit run` directly."
+        )
 
         lines.append(self._tools_note())
 

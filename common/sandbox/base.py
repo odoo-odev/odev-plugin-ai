@@ -31,6 +31,175 @@ from odev.common.version import OdooVersion
 logger = logging.getLogger(__name__)
 
 
+def open_code_inside_workspaces(
+    binds: list[tuple[Path, Path, bool, bool]], code: set[Path]
+) -> list[tuple[Path, Path, bool, bool]]:
+    """Make odev's own code writable where the user opened a folder holding it read-write.
+
+    odev and its plugins are mounted read-only, as the agent must not change code that odev
+    runs outside the sandbox. Mounted after their parents, they used to stay read-only even
+    inside a workspace the user opened to work on them (`~/repos/odoo-odev` for
+    `odoo-odev/odev-plugin-ai`): only naming the plugin's own folder made it writable. A
+    folder the user opens read-write is a choice made knowingly, so it now covers them too.
+    """
+    workspaces = [dst for _src, dst, ro, primary in binds if primary and not ro]
+
+    def opened(dst: Path) -> bool:
+        return any(dst.is_relative_to(w) for w in workspaces)
+
+    return [
+        (src, dst, False, primary) if ro and src in code and opened(dst) else (src, dst, ro, primary)
+        for src, dst, ro, primary in binds
+    ]
+
+
+_GIT_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        "node_modules",
+        "target",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".tox",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".cache",
+    }
+)
+
+_GIT_PROTECTED_ENTRIES: tuple[str, ...] = ("hooks", "config", "config.worktree")
+_GIT_WORKTREE_PROTECTED_ENTRIES: tuple[str, ...] = ("config.worktree", "gitdir")
+
+
+def _collect_git_dir_binds(git_dir: Path, guest_git_dir: Path) -> list[tuple[Path, Path, bool]]:
+    """Return ``(src, dst, ro)`` mounts protecting a ``.git`` directory without breaking commits.
+
+    The ``.git`` directory itself is bound read-write so it becomes a mountpoint (blocking
+    ``mv .git .git.bak && cp -r ...`` with ``EBUSY``), while ``hooks``, ``config``, and
+    ``config.worktree`` are bound read-only on top of it. Submodule gitdirs under
+    ``.git/modules`` and worktree metadata under ``.git/worktrees`` receive the same treatment.
+    """
+    result: list[tuple[Path, Path, bool]] = [(git_dir, guest_git_dir, False)]
+
+    for entry in _GIT_PROTECTED_ENTRIES:
+        src = git_dir / entry
+        if src.exists() and not src.is_symlink():
+            result.append((src, guest_git_dir / entry, True))
+
+    worktrees_dir = git_dir / "worktrees"
+    if worktrees_dir.is_dir() and not worktrees_dir.is_symlink():
+        with contextlib.suppress(OSError):
+            for wt in sorted(worktrees_dir.iterdir()):
+                if not wt.is_dir() or wt.is_symlink():
+                    continue
+                for entry in _GIT_WORKTREE_PROTECTED_ENTRIES:
+                    src = wt / entry
+                    if src.exists() and not src.is_symlink():
+                        result.append((src, guest_git_dir / "worktrees" / wt.name / entry, True))
+
+    modules_dir = git_dir / "modules"
+    if modules_dir.is_dir() and not modules_dir.is_symlink():
+        for dirpath, dirnames, _filenames in os.walk(modules_dir, followlinks=False):
+            dirnames.sort()
+            current = Path(dirpath)
+            if (current / "HEAD").is_file():
+                rel = current.relative_to(git_dir)
+                guest_mod = guest_git_dir / rel
+                result.append((current, guest_mod, False))
+                for entry in _GIT_PROTECTED_ENTRIES:
+                    src = current / entry
+                    if src.exists() and not src.is_symlink():
+                        result.append((src, guest_mod / entry, True))
+                # Only recurse into nested submodules, not into objects/refs/logs.
+                dirnames[:] = [d for d in dirnames if d == "modules"]
+
+    return result
+
+
+def collect_git_protection_binds(
+    binds: list[tuple[Path, Path, bool, bool]],
+) -> list[tuple[Path, Path, bool]]:
+    """Recursively find ``.git`` directories and worktree files in writable binds to protect.
+
+    Returns an ordered, deduplicated list of ``(src, dst, ro)`` mounts to layer on top of
+    writable workspace binds:
+
+    - For each ``.git`` directory: ``.git`` itself is mounted RW (pinning it as a mountpoint)
+      and ``.git/hooks``, ``.git/config``, ``.git/config.worktree`` (plus submodule/worktree
+      equivalents) are mounted RO. ``git commit``, ``git checkout``, and ``pre-commit run``
+      continue to work normally.
+    - For each ``.git`` file (worktree or submodule ``gitdir:`` pointer): the file is mounted RO
+      so it cannot be redirected to a forged gitdir inside the workspace.
+    """
+    result: list[tuple[Path, Path, bool]] = []
+    seen_dst: set[Path] = set()
+
+    def add(item: tuple[Path, Path, bool]) -> None:
+        if item[1] not in seen_dst:
+            seen_dst.add(item[1])
+            result.append(item)
+
+    for src, dst, ro, _primary in binds:
+        if ro or not src.is_dir() or src.is_symlink():
+            continue
+        for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+            current = Path(dirpath)
+            if ".git" in dirnames:
+                dirnames.remove(".git")
+                git_dir = current / ".git"
+                if not git_dir.is_symlink():
+                    guest_git_dir = dst / git_dir.relative_to(src)
+                    for item in _collect_git_dir_binds(git_dir, guest_git_dir):
+                        add(item)
+            elif ".git" in filenames:
+                git_file = current / ".git"
+                if not git_file.is_symlink():
+                    guest_git_file = dst / git_file.relative_to(src)
+                    add((git_file, guest_git_file, True))
+
+            dirnames[:] = sorted(d for d in dirnames if d not in _GIT_SCAN_SKIP_DIRS)
+
+    return result
+
+
+PROTECTED_DESK_DIRS_RELATIVE: tuple[str, ...] = (
+    ".config/odev-desk",
+    ".local/share/com.odoo.odev-desk",
+    "Library/Application Support/com.odoo.odev-desk",
+    "Library/WebKit/com.odoo.odev-desk",
+)
+
+
+def collect_protected_config_masks(
+    binds: list[tuple[Path, Path, bool, bool]],
+    host_home: Path,
+) -> list[Path]:
+    """Return guest paths to mask with a tmpfs whenever a writable bind exposes Odesk's config.
+
+    Prevents a sandboxed agent from modifying Odesk's profiles, extra folders, launchers or
+    WebView storage even if a broad parent folder (such as ``~/.config``) was added.
+    """
+    protected = [(host_home / rel).resolve() for rel in PROTECTED_DESK_DIRS_RELATIVE]
+    masked: list[Path] = []
+    seen: set[Path] = set()
+    for src, dst, ro, _primary in binds:
+        if ro:
+            continue
+        resolved_src = src.resolve()
+        for p in protected:
+            if resolved_src == p or resolved_src.is_relative_to(p):
+                target = dst
+            elif p.is_relative_to(resolved_src):
+                target = dst / p.relative_to(resolved_src)
+            else:
+                continue
+            if target not in seen:
+                seen.add(target)
+                masked.append(target)
+    return masked
+
+
 @dataclass
 class ExecutionSpec:
     """Backend-agnostic description of a sandboxed execution.
@@ -421,6 +590,11 @@ class Sandbox(OdevFrameworkMixin, ABC):
                 ],
             )
         )
+
+        code = {Path(self.odev.path).resolve()} | {
+            p.resolve() for p in self.odev.plugins_path.iterdir() if p.is_symlink()
+        }
+        binds = open_code_inside_workspaces(binds, code)
 
         # Sort binds by destination path length (ascending) to ensure parents are mounted before children.
         # For same length (e.g. same path), we ensure RW (ro=False) comes after RO (ro=True)
