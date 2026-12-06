@@ -161,12 +161,111 @@ def runtime_root() -> Path:
 # --- plumbing ----------------------------------------------------------------
 
 
+HAPPY_EYEBALLS_DELAY = 0.25
+"""Seconds to wait for the preferred address family before racing the fallback family."""
+
+TCP_KEEPIDLE_SECONDS = 30
+TCP_KEEPINTVL_SECONDS = 10
+TCP_KEEPCNT = 3
+
+
 def _tune_tcp(sock: socket.socket) -> None:
-    """Enable TCP_NODELAY and SO_KEEPALIVE so long-lived HTTP/2 streams stay responsive."""
+    """Enable TCP_NODELAY and fast TCP keepalive so long-lived HTTP/2 streams stay responsive."""
     with contextlib.suppress(OSError):
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     with contextlib.suppress(OSError):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    # Linux's default TCP_KEEPIDLE is 7200s (2h), too slow to detect silent NAT/LB idle drops.
+    for opt_name, val in (
+        ("TCP_KEEPIDLE", TCP_KEEPIDLE_SECONDS),
+        ("TCP_KEEPINTVL", TCP_KEEPINTVL_SECONDS),
+        ("TCP_KEEPCNT", TCP_KEEPCNT),
+    ):
+        opt = getattr(socket, opt_name, None)
+        if opt is not None:
+            with contextlib.suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+
+
+def _dial_candidates(
+    candidates: list[tuple[int, int, int, str, tuple]],
+    deadline: float,
+    cancel: threading.Event,
+) -> tuple[socket.socket | None, OSError | None]:
+    last_err: OSError | None = None
+    for family, socktype, proto, _, sockaddr in candidates:
+        if cancel.is_set():
+            return None, last_err
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None, last_err or TimeoutError("timed out")
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.settimeout(remaining)
+            sock.connect(sockaddr)
+        except OSError as exc:
+            last_err = exc
+            with contextlib.suppress(OSError):
+                sock.close()
+        else:
+            return sock, None
+    return None, last_err
+
+
+def _connect_upstream(host: str, port: int, timeout: float = 15.0) -> socket.socket:
+    """Connect to ``(host, port)`` with Happy Eyeballs so a stalled IPv6 route falls back to IPv4 fast."""
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"getaddrinfo returned no addresses for {host}:{port}")
+    first_family = infos[0][0]
+    primary = [info for info in infos if info[0] == first_family]
+    secondary = [info for info in infos if info[0] != first_family]
+    deadline = time.monotonic() + timeout
+    if not secondary:
+        sock, err = _dial_candidates(primary, deadline, threading.Event())
+        if sock is not None:
+            return sock
+        raise err or OSError(f"could not connect to {host}:{port}")
+
+    winner: list[socket.socket] = []
+    errors: list[OSError] = []
+    lock = threading.Lock()
+    done = threading.Event()
+    primary_done = threading.Event()
+
+    def attempt(candidates: list[tuple[int, int, int, str, tuple]], *, is_primary: bool) -> None:
+        try:
+            if not is_primary:
+                primary_done.wait(HAPPY_EYEBALLS_DELAY)
+                if done.is_set():
+                    return
+            sock, err = _dial_candidates(candidates, deadline, done)
+            if sock is not None:
+                with lock:
+                    if not winner:
+                        winner.append(sock)
+                        done.set()
+                        return
+                with contextlib.suppress(OSError):
+                    sock.close()
+            elif err is not None:
+                with lock:
+                    errors.append(err)
+        finally:
+            if is_primary:
+                primary_done.set()
+
+    t1 = threading.Thread(target=attempt, args=(primary,), kwargs={"is_primary": True}, daemon=True)
+    t2 = threading.Thread(target=attempt, args=(secondary,), kwargs={"is_primary": False}, daemon=True)
+    t1.start()
+    t2.start()
+    while not done.is_set() and (t1.is_alive() or t2.is_alive()):
+        t1.join(timeout=0.05)
+        if not done.is_set():
+            t2.join(timeout=0.05)
+    if winner:
+        return winner[0]
+    raise errors[0] if errors else TimeoutError(f"timed out connecting to {host}:{port}")
 
 
 def _pipe(src: socket.socket, dst: socket.socket, half_close: bool = True) -> None:
@@ -1273,9 +1372,10 @@ class NetSession:
             self._github(client, host)
             return
         try:
-            upstream = socket.create_connection((host, port), timeout=15)
+            upstream = _connect_upstream(host, port, timeout=15)
         except OSError as e:
             self._log(f"connect-error {host}:{port} {e!r}")
+            self._record_event("error", host, port, type(e).__name__)
             with contextlib.suppress(OSError):
                 client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             client.close()
@@ -1305,8 +1405,17 @@ class NetSession:
         kept = [
             (n, v) for n, v in headers if n.lower() not in ("connection", "proxy-connection", "proxy-authorization")
         ]
-        upstream = socket.create_connection((host, port), timeout=15)
+        try:
+            upstream = _connect_upstream(host, port, timeout=15)
+        except OSError as e:
+            self._log(f"connect-error {host}:{port} {e!r}")
+            self._record_event("error", host, port, type(e).__name__)
+            with contextlib.suppress(OSError):
+                client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            client.close()
+            return
         upstream.settimeout(None)
+        _tune_tcp(upstream)
         upstream.sendall(_join_head(f"{method} {path} {version}", [*kept, ("Connection", "close")]) + rest)
         _splice(client, upstream)
 
@@ -1336,9 +1445,9 @@ class NetSession:
         self._log(f"github {host} ({org or 'default'}) {request_line.rsplit(' ', 1)[0]}")
         self._record_event("github", host, 443, org or "default")
 
-        upstream = ssl.create_default_context().wrap_socket(
-            socket.create_connection((host, 443), timeout=15), server_hostname=host
-        )
+        raw_upstream = _connect_upstream(host, 443, timeout=15)
+        _tune_tcp(raw_upstream)
+        upstream = ssl.create_default_context().wrap_socket(raw_upstream, server_hostname=host)
         upstream.settimeout(None)
         # One thread per connection, in turn: the request body, the answer, the end. A TLS
         # socket must not be used by two threads at once (OpenSSL crashes the process).

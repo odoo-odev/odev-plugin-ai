@@ -304,3 +304,55 @@ def test_detect_github_org_from_repo_path(tmp_path: Path) -> None:
     repo = tmp_path / "odoo-ps" / "client-a"
     repo.mkdir(parents=True)
     assert netproxy.detect_github_org(repo, repo_path=tmp_path) == "odoo-ps"
+
+
+def test_tune_tcp_sets_nodelay_and_fast_keepalive() -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        netproxy._tune_tcp(sock)
+        assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE) != 0
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE) == netproxy.TCP_KEEPIDLE_SECONDS
+
+
+def test_connect_upstream_falls_back_to_secondary_family(monkeypatch: pytest.MonkeyPatch) -> None:
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        # Reserve an unused port on IPv6 loopback (or fail immediately) as primary, live IPv4 as secondary.
+        fake_infos = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::1", 1, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
+        ]
+        monkeypatch.setattr(netproxy.socket, "getaddrinfo", lambda *_a, **_kw: fake_infos)
+        conn = netproxy._connect_upstream("dual.example", port, timeout=3.0)
+        try:
+            assert conn.family == socket.AF_INET
+            peer, _ = server.accept()
+            peer.close()
+        finally:
+            conn.close()
+
+
+def test_connect_error_returns_502_and_records_error_event(runtime_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session = netproxy.NetSession(
+        profile="perso",
+        allow=["unreachable.example"],
+        deny=[],
+        github_token=None,
+        cwd="/w",
+        on_always=print,
+        interactive=False,
+    )
+    try:
+        monkeypatch.setattr(netproxy, "_connect_upstream", lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("x")))
+        client, peer = socket.socketpair()
+        try:
+            peer.sendall(b"CONNECT unreachable.example:443 HTTP/1.1\r\nHost: unreachable.example:443\r\n\r\n")
+            session._handle(client)
+            resp = peer.recv(4096)
+            assert resp.startswith(b"HTTP/1.1 502 Bad Gateway")
+            assert any(e["kind"] == "error" and e["host"] == "unreachable.example" for e in session.history)
+        finally:
+            peer.close()
+    finally:
+        session.stop()
