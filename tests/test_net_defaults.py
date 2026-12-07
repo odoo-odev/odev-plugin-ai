@@ -1,9 +1,42 @@
 """The default allowed hosts are read from `net_allow_defaults.txt`, which Odesk reads too."""
 
-from odev.plugins.odev_plugin_ai.config import DEFAULT_NET_ALLOW
+from odev.plugins.odev_plugin_ai.config import DEFAULT_NET_ALLOW, AiSection
 
 
 def test_defaults_are_hosts_only():
     assert "anthropic.com" in DEFAULT_NET_ALLOW
     assert all(host and not host.startswith("#") and "," not in host for host in DEFAULT_NET_ALLOW)
     assert len(set(DEFAULT_NET_ALLOW)) == len(DEFAULT_NET_ALLOW)
+
+
+class _Store:
+    """The few config calls the allowed-host helpers make, over a dict."""
+
+    def __init__(self, values: dict[str, str]) -> None:
+        self.values = values
+
+    def get(self, key: str, default: str = "") -> str:
+        return self.values.get(key, default)
+
+    def set(self, key: str, value: str) -> None:
+        self.values[key] = value
+
+    @property
+    def net_allow(self) -> str:
+        return self.values["net_allow"]
+
+
+def test_removing_a_host_of_a_profile_keeps_the_shared_list():
+    store = _Store({"net_allow": "github.com,pypi.org", "net_allow_perso": "github.com,example.com"})
+
+    AiSection.remove_net_allow(store, "GitHub.com", "perso")
+
+    assert store.values == {"net_allow": "github.com,pypi.org", "net_allow_perso": "example.com"}
+
+
+def test_removing_a_host_without_a_profile_edits_the_shared_list():
+    store = _Store({"net_allow": "github.com,pypi.org"})
+
+    AiSection.remove_net_allow(store, "github.com", None)
+
+    assert store.values == {"net_allow": "pypi.org"}

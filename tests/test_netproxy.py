@@ -540,3 +540,28 @@ def test_github_tunnel_refuses_data_sent_with_the_connect(runtime_dir: Path) -> 
             peer.close()
     finally:
         session.stop()
+
+
+def test_revoking_a_session_grant_leaves_the_config_alone(runtime_dir: Path) -> None:
+    """Only a host the config allows is removed from it: a grant for this session only is not there."""
+    removed: list[str] = []
+    session = netproxy.NetSession(
+        profile="perso",
+        allow=["allowed.example"],
+        deny=[],
+        github_token=None,
+        cwd="/w",
+        on_always=print,
+        on_remove_always=removed.append,
+        interactive=False,
+    )
+    try:
+        session._grant("github.com", "session")
+        session._revoke("github.com")
+        assert removed == []
+        assert session.policy.decide("github.com") == "ask"
+
+        session._revoke("allowed.example")
+        assert removed == ["allowed.example"]
+    finally:
+        session.stop()

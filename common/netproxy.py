@@ -503,13 +503,16 @@ class NetPolicy:
             else:
                 self.refused[host] = now + DENIED_MEMO_SECONDS
 
-    def revoke(self, host: str) -> None:
-        """Remove a previously granted or allowed host from this session."""
+    def revoke(self, host: str) -> bool:
+        """Remove a previously granted or allowed host from this session; whether it was an allowed one."""
         host = host.lower().rstrip(".")
         with self.lock:
             self.grants.pop(host, None)
             self.refused.pop(host, None)
-            self.allow = [p for p in self.allow if p.strip().lower() != host]
+            kept = [p for p in self.allow if p.strip().lower() != host]
+            was_allowed = len(kept) != len(self.allow)
+            self.allow = kept
+        return was_allowed
 
     def active_grants(self) -> list[dict[str, str]]:
         """Return currently active temporary/session grants."""
@@ -1427,8 +1430,8 @@ class NetSession:
         self._notify_rules()
 
     def _revoke(self, host: str) -> None:
-        self.policy.revoke(host)
-        if self.on_remove_always:
+        # A grant for this session only is not in the config: nothing to remove there.
+        if self.policy.revoke(host) and self.on_remove_always:
             with contextlib.suppress(Exception):
                 self.on_remove_always(host)
         self._log(f"revoke {host}")

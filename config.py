@@ -157,15 +157,17 @@ class AiSection(Section):
             self.set(key, f"{current},{host}".strip(","))
 
     def remove_net_allow(self, host: str, profile: str | None) -> None:
-        """Remove a host from the allowed list (profile's own list and shared list)."""
+        """Remove a host from the list ``add_net_allow`` puts it in: the profile's own, if there is one.
+
+        The shared list is left alone for a profile: the other profiles rely on it.
+        """
         host = host.strip().lower()
-        keys = [f"net_allow_{profile}", "net_allow"] if profile else ["net_allow"]
-        for key in keys:
-            raw = self.get(key, "") if key != "net_allow" else self.net_allow
-            items = [p.strip() for p in raw.split(",") if p.strip()]
-            kept = [p for p in items if p.lower() != host]
-            if len(kept) != len(items):
-                self.set(key, ",".join(kept))
+        key = f"net_allow_{profile}" if profile else "net_allow"
+        raw = self.get(key, "") if profile else self.net_allow
+        items = [p.strip() for p in raw.split(",") if p.strip()]
+        kept = [p for p in items if p.lower() != host]
+        if len(kept) != len(items):
+            self.set(key, ",".join(kept))
 
     @property
     def gh_tip_shown(self) -> str:
