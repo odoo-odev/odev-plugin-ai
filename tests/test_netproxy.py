@@ -1,5 +1,6 @@
 """The sandbox network proxy: which hosts pass, and GitHub answers read to their end."""
 
+import base64
 import json
 import shutil
 import socket
@@ -354,5 +355,73 @@ def test_connect_error_returns_502_and_records_error_event(runtime_dir: Path, mo
             assert any(e["kind"] == "error" and e["host"] == "unreachable.example" for e in session.history)
         finally:
             peer.close()
+    finally:
+        session.stop()
+
+
+def _basic(user: str, password: str) -> str:
+    return "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+
+
+@pytest.mark.parametrize(
+    ("host", "sent", "expected"),
+    [
+        # The placeholder, as gh, other API clients and git send it, becomes the token.
+        ("api.github.com", "token odev-proxied", "Bearer secret"),
+        ("api.github.com", "Bearer odev-proxied", "Bearer secret"),
+        ("github.com", _basic("x-access-token", "odev-proxied"), _basic("x-access-token", "secret")),
+        # A token of the client's own (Copilot's login) is kept, never replaced by odev's.
+        ("api.github.com", "token gho_own", "token gho_own"),
+        ("github.com", _basic("me", "gho_own"), _basic("me", "gho_own")),
+        # Nothing sent, nothing added: odev's token only goes where the placeholder asked for it.
+        ("api.github.com", None, None),
+    ],
+)
+def test_only_the_placeholder_is_swapped_for_the_token(host: str, sent: str | None, expected: str | None) -> None:
+    assert netproxy._github_request_authorization(host, sent, "secret") == expected
+
+
+def test_placeholder_without_a_token_for_the_org_goes_anonymous() -> None:
+    assert netproxy._github_request_authorization("api.github.com", "token odev-proxied", None) is None
+
+
+@pytest.mark.parametrize("value", ["Basic !!not-base64", "Digest odev-proxied", "odev-proxied"])
+def test_malformed_headers_are_not_taken_for_the_placeholder(value: str) -> None:
+    assert not netproxy._carries_placeholder(value)
+
+
+FAKE_TOKEN = "secret"  # noqa: S105 - a test value, never sent anywhere
+
+
+def _github_session() -> netproxy.NetSession:
+    return netproxy.NetSession(
+        profile="perso", allow=[], deny=[], github_token=FAKE_TOKEN, cwd="/w", on_always=print, interactive=False
+    )
+
+
+def test_agents_get_the_placeholder_in_their_environment(runtime_dir: Path) -> None:
+    session = _github_session()
+    try:
+        env = session.env()
+        assert env["GH_TOKEN"] == env["GITHUB_TOKEN"] == netproxy.PLACEHOLDER_TOKEN
+        assert "GH_CONFIG_DIR" not in env
+        assert "secret" not in json.dumps(env)
+    finally:
+        session.stop()
+
+
+def test_an_agent_with_its_own_login_gets_the_placeholder_for_gh_only(runtime_dir: Path) -> None:
+    """Copilot reads GH_TOKEN as its login: the placeholder goes to a gh config of its own."""
+    session = _github_session()
+    try:
+        env = session.env(export_github_token=False)
+        assert "GH_TOKEN" not in env
+        assert "GITHUB_TOKEN" not in env
+        gh_dir = Path(env["GH_CONFIG_DIR"])
+        assert gh_dir.parent == session.shared_dir
+        assert "oauth_token: odev-proxied" in (gh_dir / "hosts.yml").read_text()
+        assert (gh_dir / "config.yml").read_text() == 'version: "1"\n'
+        assert "password=odev-proxied" in env["GIT_CONFIG_VALUE_0"]
+        assert "secret" not in json.dumps(env)
     finally:
         session.stop()

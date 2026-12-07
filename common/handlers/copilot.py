@@ -6,18 +6,19 @@ from .base import BaseAgentHandler
 
 
 class CopilotHandler(BaseAgentHandler):
-    # Copilot CLI prefers GH_TOKEN over its own login, and a fine-grained token lacks "Copilot Requests".
-    # `gh` still finds the account of the user in ~/.config/gh, which is shared with the sandbox.
+    # Copilot CLI prefers GH_TOKEN over its own login, and neither the fine-grained token nor the
+    # proxy's placeholder can sign it in. `gh` gets the placeholder from a config of its own (see
+    # `NetSession.env`): ~/.config/gh is not mounted, the token `gh` keeps there would be readable.
     exports_github_token = False
 
     def get_config_dirs(self):
-        return [".copilot", ".config/github-copilot", ".config/gh"]
+        return [".copilot", ".config/github-copilot"]
 
     def get_persistent_dirs(self):
-        return [".copilot", ".config/github-copilot", ".config/gh"]
+        return [".copilot", ".config/github-copilot"]
 
     def get_creds_files(self):
-        return ["config.json", "hosts.json", "hosts.yml", "config.yml"]
+        return ["config.json", "hosts.json"]
 
     def get_agent_config_rel_path(self):
         return ".copilot"

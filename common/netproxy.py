@@ -9,9 +9,9 @@ it (``common.netrelay``) to the proxy here, on the host, which:
 - asks for any other host on an approval socket (Odesk answers it: once, for the
   session, always, or no), and refuses when nobody answers;
 - for GitHub, when the profile has a token, opens the TLS with a certificate from a CA
-  made for this session only (its key never leaves the host), and replaces whatever
-  ``Authorization`` the client sent with the profile's token: ``gh`` and ``git`` in the
-  sandbox hold a placeholder, never the token;
+  made for this session only (its key never leaves the host), and swaps the placeholder
+  ``gh`` and ``git`` hold in the sandbox for the profile's token: the token never enters
+  the sandbox, and a request carrying a token of its own (Copilot's) is left as it is;
 - publishes on the host's ``127.0.0.1`` every port the sandbox listens on (an Odoo on
   8069, say), on the same port when it is free.
 
@@ -943,6 +943,39 @@ def _github_authorization(host: str, token: str) -> str:
     return f"Bearer {token}"
 
 
+def _carries_placeholder(authorization: str) -> bool:
+    """Whether an Authorization header holds the placeholder odev gave the sandbox, in any form.
+
+    `gh` sends ``token <t>``, other clients ``Bearer <t>``, and git basic auth with the
+    placeholder as its password.
+    """
+    scheme, _, credentials = authorization.strip().partition(" ")
+    credentials = credentials.strip()
+    if scheme.lower() in ("bearer", "token"):
+        return credentials == PLACEHOLDER_TOKEN
+    if scheme.lower() == "basic":
+        try:
+            decoded = base64.b64decode(credentials, validate=True).decode()
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return decoded.partition(":")[2] == PLACEHOLDER_TOKEN
+    return False
+
+
+def _github_request_authorization(host: str, sent: str | None, token: str | None) -> str | None:
+    """The Authorization header to send GitHub, from the one the client ``sent``.
+
+    Only the placeholder is swapped for the token. A request without one stays anonymous,
+    and one with a token of its own (Copilot signing in with its own account) keeps it:
+    odev's token goes on no request that did not ask for it.
+    """
+    if sent is None:
+        return None
+    if _carries_placeholder(sent):
+        return _github_authorization(host, token) if token else None
+    return sent
+
+
 # --- ports -------------------------------------------------------------------
 
 
@@ -1146,20 +1179,40 @@ class NetSession:
                     "NODE_EXTRA_CA_CERTS": bundle,
                 }
             )
+            # git asks a credential helper before its first push: give it the placeholder.
+            env.update(
+                {
+                    "GIT_CONFIG_COUNT": "1",
+                    "GIT_CONFIG_KEY_0": "credential.https://github.com.helper",
+                    "GIT_CONFIG_VALUE_0": (
+                        f"!f() {{ echo username=x-access-token; echo password={PLACEHOLDER_TOKEN}; }}; f"
+                    ),
+                }
+            )
             if export_github_token:
-                env.update(
-                    {
-                        "GH_TOKEN": PLACEHOLDER_TOKEN,
-                        "GITHUB_TOKEN": PLACEHOLDER_TOKEN,
-                        # git asks a credential helper before its first push: give it the placeholder.
-                        "GIT_CONFIG_COUNT": "1",
-                        "GIT_CONFIG_KEY_0": "credential.https://github.com.helper",
-                        "GIT_CONFIG_VALUE_0": (
-                            f"!f() {{ echo username=x-access-token; echo password={PLACEHOLDER_TOKEN}; }}; f"
-                        ),
-                    }
-                )
+                env.update({"GH_TOKEN": PLACEHOLDER_TOKEN, "GITHUB_TOKEN": PLACEHOLDER_TOKEN})
+            else:
+                # An agent that reads GH_TOKEN as its own login (Copilot) must not get the
+                # placeholder there: `gh` gets it from a config of its own instead.
+                env["GH_CONFIG_DIR"] = str(self._placeholder_gh_config())
         return env
+
+    def _placeholder_gh_config(self) -> Path:
+        """A `gh` config folder, in the sandbox's shared folder, logged in with the placeholder."""
+        gh_dir = self.shared_dir / "gh"
+        gh_dir.mkdir(exist_ok=True)
+        (gh_dir / "hosts.yml").write_text(
+            "github.com:\n"
+            "    users:\n"
+            "        x-access-token:\n"
+            f"            oauth_token: {PLACEHOLDER_TOKEN}\n"
+            "    git_protocol: https\n"
+            f"    oauth_token: {PLACEHOLDER_TOKEN}\n"
+            "    user: x-access-token\n"
+        )
+        # Marked as migrated already: otherwise `gh` first asks GitHub whose token it is, and stops.
+        (gh_dir / "config.yml").write_text('version: "1"\n')
+        return gh_dir
 
     def wrap(self, agent_cmd: list[str]) -> list[str]:
         """Run the agent behind the relay, with the system Python."""
@@ -1420,7 +1473,7 @@ class NetSession:
         _splice(client, upstream)
 
     def _github(self, client: socket.socket, host: str) -> None:
-        """Open the client's TLS, put the org/profile token on its request, send it to GitHub."""
+        """Open the client's TLS, swap the placeholder of its request for the org/profile token, send it to GitHub."""
         assert self.ca and (self.github_token or self.github_token_for_org)  # noqa: S101 - only called with both
         tls = self.ca.server_context(host).wrap_socket(client, server_side=True)
         head, rest = _read_head(tls)
@@ -1439,8 +1492,8 @@ class NetSession:
         token = (self.github_token_for_org(org) if self.github_token_for_org else None) or self.github_token
         # Kept alive towards GitHub so that it frames its answer (a length or chunks):
         # with Connection: close it may end the body by closing, and not close.
-        if token:
-            headers.append(("Authorization", _github_authorization(host, token)))
+        if authorization := _github_request_authorization(host, fields.get("authorization"), token):
+            headers.append(("Authorization", authorization))
         headers.append(("Connection", "keep-alive"))
         self._log(f"github {host} ({org or 'default'}) {request_line.rsplit(' ', 1)[0]}")
         self._record_event("github", host, 443, org or "default")

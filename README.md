@@ -180,8 +180,11 @@ The default hosts (agents, GitHub, package registries) are listed in `net_allow_
 `ai.net_allow` on its first run, so hosts added to that file later do not reach an existing config on their own: Odesk
 shows the missing ones and restores them with its Sync button, or add them with `odev config ai.net_allow`.
 
-When `gh` is installed, the proxy also holds the GitHub token: the sandbox only sees a placeholder, and the proxy puts
-the real token on requests to `github.com` and `api.github.com`. The token is chosen by the organisation of the
+When `gh` is installed, the proxy also holds the GitHub token: the sandbox only sees a placeholder, and the proxy swaps
+it for the real token on requests to `github.com` and `api.github.com`. Only the placeholder is swapped: a request
+without it stays anonymous, and one carrying a token of its own keeps it (Copilot signs in with its own account, and
+gets the placeholder through a `gh` config of the session rather than `GH_TOKEN`; `~/.config/gh` is not mounted in
+its sandbox). The token is chosen by the organisation of the
 repository the request targets (`api:<org>`), then by the organisation of the working folder, the profile (`api:<profile>`)
 and finally the default one (`api`). Create it as a fine-grained personal access token
 (<https://github.com/settings/personal-access-tokens/new>) with the organisation as resource owner, a short
