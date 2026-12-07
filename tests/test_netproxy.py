@@ -7,6 +7,7 @@ import shutil
 import socket
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -469,3 +470,35 @@ def test_runtime_root_open_to_others_is_closed(runtime_dir: Path) -> None:
         assert [s["id"] for s in netproxy.discover_sessions()] == [session.id]
     finally:
         session.stop()
+
+
+def test_a_client_that_stops_reading_is_dropped_without_blocking_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every connection notifies the clients: one that never reads must not freeze the sandbox's network."""
+    monkeypatch.setattr(netproxy, "SEND_TIMEOUT", 0.2)
+    path = Path(tempfile.mkdtemp(prefix="odev-t-", dir="/tmp")) / "approve.sock"
+    hub = netproxy.ApprovalHub(path, hello=dict)
+    stuck = socket.socket(socket.AF_UNIX)
+    try:
+        stuck.connect(str(path))
+        stuck.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        deadline = time.monotonic() + 5
+        while not hub.clients and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        started = time.monotonic()
+        for _ in range(50):
+            hub.notify({"type": "event", "host": "x" * 65536})
+        assert time.monotonic() - started < 3  # noqa: PLR2004 - well under one timeout per message
+        assert hub.clients == []
+
+        other = socket.socket(socket.AF_UNIX)
+        other.settimeout(5)
+        other.connect(str(path))
+        assert json.loads(other.makefile("r").readline())["type"] == "hello"
+        other.close()
+    finally:
+        stuck.close()
+        hub.close()
+        shutil.rmtree(path.parent, ignore_errors=True)

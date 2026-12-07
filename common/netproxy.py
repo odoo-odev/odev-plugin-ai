@@ -31,6 +31,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import ssl
@@ -145,6 +146,9 @@ EPHEMERAL_PORT_START = 32768
 
 MAX_HISTORY = 200
 """How many recent connection events are kept in memory for Odesk / `odev ai-net`."""
+
+SEND_TIMEOUT = 2.0
+"""How long an approval client has to read a message before it is dropped."""
 
 SYSTEM_CA_BUNDLES = (
     "/etc/pki/tls/certs/ca-bundle.crt",  # Fedora, RHEL
@@ -547,6 +551,8 @@ class ApprovalHub:
         self.clients: list[socket.socket] = []
         self.pending: dict[str, dict] = {}
         self.lock = threading.Lock()
+        # Apart from ``lock``: a client slow to read holds up the messages, never the proxy's state.
+        self.send_lock = threading.RLock()
         self.server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.server.bind(str(path))
         os.chmod(path, 0o600)
@@ -561,15 +567,25 @@ class ApprovalHub:
                 client.close()
 
     def _send(self, client: socket.socket, message: dict) -> bool:
-        try:
-            client.sendall((json.dumps(message) + "\n").encode())
-        except OSError:
-            return False
-        return True
+        """Send one line, giving up on a client that does not read it within ``SEND_TIMEOUT``.
+
+        Every connection of the sandbox notifies the clients: one that stopped reading (a hung
+        Odesk, a ``nc -U`` left open) must not block them all. It is dropped instead.
+        """
+        with self.send_lock:
+            if _send_within(client, (json.dumps(message) + "\n").encode(), SEND_TIMEOUT):
+                return True
+        with contextlib.suppress(OSError):
+            client.shutdown(socket.SHUT_RDWR)
+        return False
 
     def notify(self, message: dict) -> None:
         with self.lock:
-            self.clients = [c for c in self.clients if self._send(c, message)]
+            clients = list(self.clients)
+        dropped = [c for c in clients if not self._send(c, message)]
+        if dropped:
+            with self.lock:
+                self.clients = [c for c in self.clients if c not in dropped]
 
     def _accept(self) -> None:
         while True:
@@ -577,12 +593,24 @@ class ApprovalHub:
                 client, _ = self.server.accept()
             except OSError:
                 return
-            with self.lock:
-                self._send(client, {"type": "hello", **self.hello()})
-                for ask in self.pending.values():
-                    self._send(client, ask["message"])
-                self.clients.append(client)
+            try:
+                self._welcome(client)
+            except Exception:  # noqa: BLE001 - one client failing must not stop the others from connecting
+                with contextlib.suppress(OSError):
+                    client.close()
+                continue
             threading.Thread(target=self._read, args=(client,), daemon=True).start()
+
+    def _welcome(self, client: socket.socket) -> None:
+        """Send the session and the pending asks, before any message that comes after them."""
+        with self.send_lock:
+            hello = {"type": "hello", **self.hello()}
+            with self.lock:
+                asks = [ask["message"] for ask in self.pending.values()]
+                self.clients.append(client)
+            for message in (hello, *asks):
+                if not self._send(client, message):
+                    break
 
     def _read(self, client: socket.socket) -> None:
         # The session may end, and close the client, while a line is being read.
@@ -1004,6 +1032,22 @@ def _github_request_authorization(host: str, sent: str | None, token: str | None
     if _carries_placeholder(sent):
         return _github_authorization(host, token) if token else None
     return sent
+
+
+def _send_within(sock: socket.socket, data: bytes, timeout: float) -> bool:
+    """Send all of ``data`` within ``timeout`` seconds, without ever blocking past it."""
+    deadline = time.monotonic() + timeout
+    view = memoryview(data)
+    while view:
+        try:
+            view = view[sock.send(view, socket.MSG_DONTWAIT) :]
+        except BlockingIOError:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([], [sock], [], remaining)[1]:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 # --- ports -------------------------------------------------------------------
