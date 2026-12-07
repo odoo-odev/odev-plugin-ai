@@ -184,7 +184,7 @@ class AgentCLI(OdevFrameworkMixin):
         # Deduplicate while preserving order
         return ":".join(dict.fromkeys(items))
 
-    def run(  # noqa: PLR0912, PLR0913, PLR0915 - carries the full sandbox invocation context
+    def run(  # noqa: PLR0913, PLR0915 - carries the full sandbox invocation context
         self,
         prompt: str,
         sandbox_dirs: list[str],
@@ -236,7 +236,10 @@ class AgentCLI(OdevFrameworkMixin):
 
         # Held until the session ends: a concurrent launch reaps every `odev-ai-*` dir older
         # than a few minutes, and these are the live session's $HOME, /tmp and PG dirs.
-        with PostgresSandbox.claim_dirs(playground, sandbox_tmp, proxy_dir, pg_data_dir):
+        with (
+            PostgresSandbox.claim_dirs(playground, sandbox_tmp, proxy_dir, pg_data_dir),
+            contextlib.ExitStack() as stop,
+        ):
             sandbox_data = self.sandbox.prepare_sandbox_config(
                 sandbox_dirs=sandbox_dirs,
                 extra_bind_dirs=extra_bind_dirs,
@@ -279,6 +282,10 @@ class AgentCLI(OdevFrameworkMixin):
 
             resume = self._resolve_resume(resume, cwd)
             net = self._start_net_session(cwd)
+            if net:
+                # Whatever happens before the agent ends (an error, Ctrl+C at a prompt): the proxy,
+                # its sockets and its folders must not outlive the run.
+                stop.callback(self._end_net_session, net)
 
             # In the system prompt of an agent that has one, so that the note also reaches a
             # session started without a prompt, and every resumed one. Otherwise only ever
@@ -298,8 +305,6 @@ class AgentCLI(OdevFrameworkMixin):
             )
 
             if not agent_cmd:
-                if net:
-                    net.stop()
                 return False
 
             agent_cmd.extend(mcp_setup.args)
@@ -353,11 +358,7 @@ class AgentCLI(OdevFrameworkMixin):
                 net=net,
             )
 
-            try:
-                return self.sandbox.execute(spec)
-            finally:
-                if net:
-                    self._end_net_session(net)
+            return self.sandbox.execute(spec)
 
     def _start_net_session(self, cwd: str) -> NetSession | None:
         """Start the proxy the sandbox reaches the internet through, when `ai.net_filter` is on or audit."""

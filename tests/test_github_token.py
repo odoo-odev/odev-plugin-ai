@@ -8,6 +8,7 @@ kept forever.
 import signal
 import subprocess
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -159,3 +160,31 @@ def test_kept_tokens_label() -> None:
     assert AgentCLI._kept_github_tokens_label(None, {"b": "1", "a": "2"}) == "GitHub tokens of a, b kept on the host, "
     assert AgentCLI._kept_github_tokens_label("tok", {}) == "GitHub token kept on the host, "
     assert AgentCLI._kept_github_tokens_label(None, {}) == ""
+
+
+def test_the_proxy_stops_when_the_launch_fails_before_the_agent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """An error or a Ctrl+C between the proxy's start and the agent's must not leave the proxy running."""
+    monkeypatch.setattr(agent_module.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(agent_module.PostgresSandbox, "cleanup_orphans", classmethod(lambda cls: None))
+    monkeypatch.setattr(agent_module, "load_folder_servers", lambda folder: {})
+    ended: list[object] = []
+    net = SimpleNamespace(note=lambda: "")
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    agent = SimpleNamespace(
+        edit=False,
+        cli="claude",
+        sandbox=SimpleNamespace(prepare_sandbox_config=lambda **kw: {"binds": [], "active_venv_path": None}),
+        _resolve_resume=lambda resume, cwd: None,
+        _start_net_session=lambda cwd: net,
+        _end_net_session=ended.append,
+        _environment_note=interrupted,
+    )
+
+    with pytest.raises(KeyboardInterrupt):
+        AgentCLI.run(agent, "prompt", [str(tmp_path)])
+    assert ended == [net]
