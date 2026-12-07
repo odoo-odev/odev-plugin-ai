@@ -502,3 +502,18 @@ def test_a_client_that_stops_reading_is_dropped_without_blocking_the_others(
         stuck.close()
         hub.close()
         shutil.rmtree(path.parent, ignore_errors=True)
+
+
+def test_ports_are_published_and_none_after_stop(tmp_path: Path) -> None:
+    probe = socket.create_server(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    publisher = netproxy.PortPublisher(tmp_path / "info.json", tmp_path / "in.sock", set(), lambda _: None)
+
+    assert publisher._sync({port}) is True
+    assert list(publisher.mapping) == [port]
+    publisher.stop()
+
+    assert publisher.mapping == {}
+    assert publisher._sync({port}) is False
+    assert publisher.mapping == {}

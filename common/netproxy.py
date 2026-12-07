@@ -1106,19 +1106,24 @@ class PortPublisher:
         self.exclude = exclude
         self.on_change = on_change
         self.published: dict[int, tuple[int, socket.socket]] = {}
+        # `mapping` is read from other threads (the approval hub's hello) while `_watch` changes it.
+        self.lock = threading.Lock()
         self.stopped = threading.Event()
         threading.Thread(target=self._watch, daemon=True).start()
 
     @property
     def mapping(self) -> dict[int, int]:
-        return {inner: outer for inner, (outer, _) in self.published.items()}
+        with self.lock:
+            return {inner: outer for inner, (outer, _) in self.published.items()}
 
     def stop(self) -> None:
         self.stopped.set()
-        for _, server in self.published.values():
+        with self.lock:
+            servers = [server for _, server in self.published.values()]
+            self.published.clear()
+        for server in servers:
             with contextlib.suppress(OSError):
                 server.close()
-        self.published.clear()
 
     def _pid(self) -> int | None:
         with contextlib.suppress(OSError, ValueError, KeyError):
@@ -1134,7 +1139,15 @@ class PortPublisher:
             if not Path(f"/proc/{pid}").exists():
                 return
             current = listening_ports(pid) - self.exclude
-            changed = False
+            if self._sync(current):
+                self.on_change(self.mapping)
+
+    def _sync(self, current: set[int]) -> bool:
+        """Publish the new ports and close the ones gone; whether anything changed."""
+        changed = False
+        with self.lock:
+            if self.stopped.is_set():
+                return False
             for port in current - self.published.keys():
                 if (server := self._bind(port)) is not None:
                     self.published[port] = (server.getsockname()[1], server)
@@ -1144,8 +1157,7 @@ class PortPublisher:
                 with contextlib.suppress(OSError):
                     self.published.pop(port)[1].close()
                 changed = True
-            if changed:
-                self.on_change(self.mapping)
+        return changed
 
     @staticmethod
     def _bind(port: int) -> socket.socket | None:
