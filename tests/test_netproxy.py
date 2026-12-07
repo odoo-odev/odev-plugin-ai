@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import shutil
 import socket
 import tempfile
@@ -440,5 +441,31 @@ def test_ports_file_is_not_written_through_a_symlink(runtime_dir: Path, tmp_path
         assert not session.ports_file.is_symlink()
         assert json.loads(session.ports_file.read_text()) == {"8000": 8000}
         assert [p.name for p in session.ports_file.parent.glob(".ports.json.*")] == []
+    finally:
+        session.stop()
+
+
+def test_runtime_root_of_another_user_is_refused(runtime_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """In a shared /tmp, a root someone else made first must neither be used nor read."""
+    root = runtime_dir / "odev-ai-net"
+    root.mkdir(mode=0o777)
+    root.chmod(0o777)
+    (root / "fake.json").write_text(json.dumps({"approve": str(root / "fake.json"), "pid": os.getpid()}))
+    other_user = os.getuid() + 1
+    monkeypatch.setattr(netproxy.os, "getuid", lambda: other_user)
+
+    with pytest.raises(PermissionError):
+        netproxy.NetSession(profile="", allow=[], deny=[], github_token=None, cwd="/w", on_always=print)
+    assert netproxy.discover_sessions() == []
+
+
+def test_runtime_root_open_to_others_is_closed(runtime_dir: Path) -> None:
+    root = runtime_dir / "odev-ai-net"
+    root.mkdir()
+    root.chmod(0o777)
+    session = netproxy.NetSession(profile="", allow=[], deny=[], github_token=None, cwd="/w", on_always=print)
+    try:
+        assert not root.stat().st_mode & 0o077
+        assert [s["id"] for s in netproxy.discover_sessions()] == [session.id]
     finally:
         session.stop()

@@ -34,6 +34,7 @@ import re
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -156,6 +157,35 @@ def runtime_root() -> Path:
     """Folder where the sessions announce themselves to Odesk; never mounted in a sandbox."""
     base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
     return Path(base) / "odev-ai-net"
+
+
+def _is_private_dir(path: Path) -> bool:
+    """Whether ``path`` is a real folder of this user that nobody else can write to.
+
+    Without ``XDG_RUNTIME_DIR`` (cron, ssh without logind) the root is in ``/tmp``, where
+    another user may have made it first: their session files would point Odesk and
+    `odev ai-net` at their own approval socket.
+    """
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and not info.st_mode & 0o022
+
+
+def _private_runtime_root() -> Path:
+    """The runtime root, made if missing; refused when it is not this user's own."""
+    root = runtime_root()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = root.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise PermissionError(
+            f"{root} belongs to another user, the network filter cannot start safely: "
+            "remove it, or set XDG_RUNTIME_DIR to a folder of your own."
+        )
+    if info.st_mode & 0o077:
+        os.chmod(root, 0o700)
+    return root
 
 
 # --- plumbing ----------------------------------------------------------------
@@ -794,7 +824,7 @@ def _pid_alive(pid: int) -> bool:
 def discover_sessions() -> list[dict]:
     """Return the descriptors of every live AI network session on this machine."""
     root = runtime_root()
-    if not root.is_dir():
+    if not _is_private_dir(root):
         return []
     sessions: list[dict] = []
     for path in sorted(root.glob("*.json")):
@@ -1143,8 +1173,7 @@ class NetSession:
         self.history: list[dict] = []
         self._history_lock = threading.Lock()
 
-        root = runtime_root()
-        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        root = _private_runtime_root()
         # Short: a Unix socket path is limited to about a hundred bytes.
         self.host_dir = root / self.id
         self.host_dir.mkdir(mode=0o700)
