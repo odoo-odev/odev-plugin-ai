@@ -35,9 +35,7 @@ HTML_TAG = re.compile(r"<[a-zA-Z/][^>]*>")
 # as ``uri``. A url image is left as it stands; only these are rewritten, because one base64
 # screenshot blows past the ~128kB the kernel allows a single command-line argument and the
 # prompt rides on argv - so the payload is written to a file and the src swapped for its path.
-DATA_URI_IMG = re.compile(
-    r"""<img\b[^>]*\bsrc\s*=\s*["'](?P<uri>data:[^"']*)["'][^>]*>""", re.IGNORECASE
-)
+DATA_URI_IMG = re.compile(r"""<img\b[^>]*\bsrc\s*=\s*["'](?P<uri>data:[^"']*)["'][^>]*>""", re.IGNORECASE)
 
 # A readable extension for the common image types a browser pastes, since
 # ``mimetypes.guess_extension`` is platform-dependent (``.jpe`` for jpeg on some boxes).
@@ -145,7 +143,7 @@ def _read_clipboard() -> str:
         ["xclip", "-selection", "clipboard", "-o"],
     ):
         try:
-            result = subprocess.run(command, capture_output=True, check=True)
+            result = subprocess.run(command, capture_output=True, check=True)  # noqa: S603 - fixed argv
         except FileNotFoundError:
             # The tool is not installed: try the next one.
             continue
@@ -164,6 +162,94 @@ def _read_clipboard() -> str:
     )
 
 
+SOURCE_URL_TYPES = ("text/x-moz-url-priv", "chromium/x-source-url")
+"""Clipboard flavours naming the page a selection was copied on: Firefox's, Chromium's."""
+
+
+def _decode_source_url(raw: bytes) -> str | None:
+    """Return the url in a source-url flavour: Firefox may write it in UTF-16, Chromium in UTF-8."""
+    if not raw:
+        return None
+
+    if b"\x00" in raw:
+        text = raw.decode("utf-16-le" if raw[1:2] == b"\x00" else "utf-16-be", errors="replace").lstrip("\ufeff")
+    else:
+        text = raw.decode("utf-8", errors="replace")
+
+    url = text.replace("\x00", "").strip().splitlines()[0].strip() if text.strip() else ""
+    return url if url.startswith(("http://", "https://")) else None
+
+
+def read_clipboard_source_url() -> str | None:
+    """Return the url of the page the clipboard was copied on, or None when it does not say.
+
+    Firefox and Chromium put it beside the HTML they copy; a plain-text copy, another
+    application or a missing clipboard tool leaves nothing to read, which is not an error:
+    the source is a hint, the pasted text is what matters.
+    """
+    for mimetype in SOURCE_URL_TYPES:
+        for command in (
+            ["wl-paste", "--no-newline", "--type", mimetype],
+            ["xclip", "-selection", "clipboard", "-o", "-t", mimetype],
+        ):
+            try:
+                result = subprocess.run(command, capture_output=True, check=True, timeout=5)  # noqa: S603 - fixed argv
+            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                continue
+
+            if url := _decode_source_url(result.stdout):
+                return url
+
+    return None
+
+
+TASK_URL = re.compile(r"^https?://(?:www\.)?odoo\.com/\S*?task\S*?/(\d+)/?(?:[?#]\S*)?$")
+"""An odoo.com task as the browser shows it, in any of its views.
+
+``/odoo/project/12/tasks/345``, ``/odoo/my-tasks/345``, ``/my/tasks/345?access_token=…``:
+the id is the number closing a path that names tasks. A project, a database or any other
+odoo.com page names none, and gives no id rather than a wrong one.
+"""
+
+WEB_TASK_URL = re.compile(r"^https?://(?:www\.)?odoo\.com/web#\S*")
+"""The older ``/web#id=345&model=project.task`` form, whose fragment is read as a query."""
+
+
+def task_id_of_url(url: str | None) -> str | None:
+    """Return the id of the odoo.com task ``url`` points to, or None when it names no task."""
+    if not url:
+        return None
+
+    if match := TASK_URL.match(url.strip()):
+        return match.group(1)
+
+    if WEB_TASK_URL.match(url.strip()):
+        fragment = urllib.parse.parse_qs(urllib.parse.urlsplit(url.strip()).fragment)
+        if fragment.get("model") == ["project.task"] and (ids := fragment.get("id")) and ids[0].isdigit():
+            return ids[0]
+
+    return None
+
+
+def source_note(url: str | None) -> str:
+    """Return the line closing a pasted prompt with the page it came from, or "" without one.
+
+    Put after the task rather than in front of it: the agent reads the task first, then
+    where it lives. A task's id and link are what a branch, a commit tag or a pull request
+    refer to; stated here, the agent uses them instead of asking for what was just copied.
+    """
+    if not url:
+        return ""
+
+    if task_id := task_id_of_url(url):
+        return (
+            f"Task: {task_id} ({url}). Use this id and link wherever the task is referenced - branch name, "
+            "commit tag, pull request - rather than asking for them."
+        )
+
+    return f"Copied from: {url}"
+
+
 def _to_text(content: str) -> str:
     """Return the clipboard content as text, images kept as links.
 
@@ -178,7 +264,7 @@ def _to_text(content: str) -> str:
     content = _save_data_uri_images(content)
 
     h = html2text.HTML2Text()
-    h.ignore_links = True
+    h.ignore_links = False
     # Keep the images as links: the url images stay in the text as ``![alt](url)`` for
     # the agent to load by itself.
     h.ignore_images = False

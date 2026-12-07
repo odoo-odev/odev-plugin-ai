@@ -7,7 +7,12 @@ from odev.common.commands import DatabaseCommand
 from odev.common.logging import logging
 
 from odev.plugins.odev_plugin_ai.common.mixins import AICommandMixin
-from odev.plugins.odev_plugin_ai.common.paste import PasteError, read_pasted_prompt
+from odev.plugins.odev_plugin_ai.common.paste import (
+    PasteError,
+    read_clipboard_source_url,
+    read_pasted_prompt,
+    source_note,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -53,14 +58,17 @@ class AICommand(DatabaseCommand, AICommandMixin):
     it, the user does not type it.
     """
 
+    pasted_source_url: str | None = None
+    """Url of the page the pasted content was copied on, when the browser said it."""
+
     def infer_database_instance(self):
         try:
             return super().infer_database_instance()
-        except Exception:
+        except Exception:  # noqa: BLE001 - see below, any failure means "not a database"
             # The first positional arg may be the start of the prompt (not a real database name).
             # Catching broadly here prevents SQL syntax errors when the "name" contains characters
             # like apostrophes (e.g. French text) that break raw-string SQL in database_exists().
-            from odev.common.databases import DummyDatabase
+            from odev.common.databases import DummyDatabase  # noqa: PLC0415 - only needed on this path
 
             return DummyDatabase()
 
@@ -100,8 +108,16 @@ class AICommand(DatabaseCommand, AICommandMixin):
             except PasteError as error:
                 raise self.error(str(error)) from error
             prompt_parts.append(pasted)
+            # The page it was copied on: kept for a command that takes more from it (the
+            # Ps-Tools task an analysis is delivered to), and told to the agent below.
+            self.pasted_source_url = read_clipboard_source_url()
 
         prompt = " ".join(prompt_parts)
+
+        # Last, after the task: its id and link, for the agent to put in a branch, a
+        # commit or a pull request rather than ask for what was just copied.
+        if note := source_note(self.pasted_source_url):
+            prompt = f"{prompt}\n\n{note}"
 
         # The preamble leads: it frames the task and names the skill to work by, so it
         # reads as the instructions the typed and pasted content are then handed to.
