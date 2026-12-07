@@ -110,7 +110,8 @@ odev config skills.repositories odoo-ps/ps-extra-skills,my-org/more-skills
 They are cloned next to the PS repository (under `repositories/<organization>/<name>`) and refreshed on the same
 schedule. Unlike the PS repository — from which only the skills a command declares it needs are taken — **every** skill
 these repositories ship is installed, since you add a repository precisely to get its skills. Disable any of them by name
-with `skills.disabled`, exactly as for the built-in ones. Entries not shaped like `organization/name` are ignored.
+with `skills.disabled`, exactly as for the built-in ones. Remove a repository from the list and its skills are removed
+from the agents on the next run. Entries not shaped like `organization/name` are ignored.
 
 When a run targets a specific Odoo version — named with `-V` (`odev ai -V 18.0`) or inferred from the database the agent
 works on — the skills shipped with that version's source (`<worktrees>/<version>/odoo/skills`, e.g. `odoo-guidelines`)

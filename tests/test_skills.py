@@ -26,6 +26,7 @@ from odev.plugins.odev_plugin_ai.common.skills import (
     NPM_LOCK,
     SKILL_TARGETS,
     SKILLS_REPO,
+    _managed_roots,
     _refresh_repository,
     _skills_in,
     ensure_skills,
@@ -305,6 +306,54 @@ def test_malformed_repositories_are_ignored() -> None:
     assert extra_skill_repositories(_config(repos)) == ["ok/one"]
 
 
+@pytest.mark.parametrize("repo", ["../..", "../.ssh", "org/..", "./x", "org/.", ".ssh/keys", "-x/y", "org/a b"])
+def test_repositories_leading_out_of_the_clones_are_ignored(repo: str) -> None:
+    """The clone path is built from the name and mounted in the sandbox: it must stay a clone."""
+    assert extra_skill_repositories(_config([repo, "ok/one"])) == ["ok/one"]
+
+
+def test_dotted_repository_names_are_kept() -> None:
+    """GitHub allows dots, dashes and underscores in a repository name."""
+    assert extra_skill_repositories(_config(["my-org/ai.skills_v2"])) == ["my-org/ai.skills_v2"]
+
+
+@pytest.fixture
+def clones(tmp_path: Path) -> SimpleNamespace:
+    """Three clones under the repositories directory, each with one skill linked into Claude's.
+
+    The built-in one and `my-org/old`, an extra repository a previous run installed from, are ours.
+    `other/clone` is linked by the user himself.
+    """
+    repositories = tmp_path / "repositories"
+    claude_dir = tmp_path / "home" / ".claude" / "skills"
+    claude_dir.mkdir(parents=True)
+
+    for repo, name in ((SKILLS_REPO, "odev"), ("my-org/old", "old"), ("other/clone", "mine")):
+        _make_skill(repositories / repo / "skills" / name)
+        (claude_dir / name).symlink_to(repositories / repo / "skills" / name, target_is_directory=True)
+
+    odev = SimpleNamespace(config=SimpleNamespace(paths=SimpleNamespace(repositories=repositories)), home_path=tmp_path)
+    config = SimpleNamespace(skills=SimpleNamespace(installed_repositories=["my-org/old"]))
+    install_skills(
+        {"odev": repositories / SKILLS_REPO / "skills" / "odev"}, tmp_path / "home", _managed_roots(odev, config, [])
+    )
+    return SimpleNamespace(claude_dir=claude_dir)
+
+
+def test_link_to_another_clone_is_kept(clones: SimpleNamespace) -> None:
+    """A link the user made into a clone we do not install from is not ours to prune."""
+    assert (clones.claude_dir / "mine").is_symlink()
+
+
+def test_dropped_repository_skills_are_pruned(clones: SimpleNamespace) -> None:
+    """A repository removed from the config takes its skills away on the next run."""
+    assert not (clones.claude_dir / "old").is_symlink()
+
+
+def test_builtin_skill_stays_linked(clones: SimpleNamespace) -> None:
+    assert (clones.claude_dir / "odev").is_symlink()
+
+
 @pytest.fixture
 def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """A cloned skills repository whose refresh is due, recording the git calls."""
@@ -326,7 +375,9 @@ def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr("odev.common.connectors.git.GitConnector", FakeGit)
     monkeypatch.setattr("odev.plugins.odev_plugin_ai.common.skills.install_skills", lambda *a, **k: None)
     config = SimpleNamespace(
-        skills=SimpleNamespace(date=None, is_refresh_needed=lambda: True, disabled=[], repositories=[])
+        skills=SimpleNamespace(
+            date=None, is_refresh_needed=lambda: True, disabled=[], repositories=[], installed_repositories=[]
+        )
     )
     odev = SimpleNamespace(
         config=SimpleNamespace(paths=SimpleNamespace(repositories=Path("/nowhere"))), home_path=Path("/nowhere")
@@ -389,7 +440,9 @@ def test_version_skills_are_announced(monkeypatch: pytest.MonkeyPatch, tmp_path:
     monkeypatch.setattr(module, "install_skills", lambda *a, **k: None)
     monkeypatch.setattr(module.logger, "info", messages.append)
     config = SimpleNamespace(
-        skills=SimpleNamespace(is_refresh_needed=lambda: False, disabled=[], branch="", repositories=[])
+        skills=SimpleNamespace(
+            is_refresh_needed=lambda: False, disabled=[], branch="", repositories=[], installed_repositories=[]
+        )
     )
     odev = SimpleNamespace(config=SimpleNamespace(paths=SimpleNamespace(repositories=tmp_path)), home_path=tmp_path)
 

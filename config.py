@@ -144,6 +144,19 @@ class SkillsSection(Section):
         self.set("repositories", ",".join(value))
 
     @property
+    def installed_repositories(self) -> list[str]:
+        """Extra skill repositories the last run installed skills from.
+
+        You should not have to modify this value as it is updated automatically. It lets a repository
+        removed from ``skills.repositories`` have its skills removed from the agents on the next run.
+        """
+        return [s for s in self.get("installed_repositories", "").split(",") if s]
+
+    @installed_repositories.setter
+    def installed_repositories(self, value: list[str]):
+        self.set("installed_repositories", ",".join(value))
+
+    @property
     def date(self) -> datetime:
         """Last time the installed skills were refreshed from their repository.
 

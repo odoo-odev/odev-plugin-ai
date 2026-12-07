@@ -14,6 +14,7 @@ Links left behind by a previous npm installation are removed so skills keep bein
 
 import json
 import os
+import re
 import shutil
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +27,13 @@ logger = logging.getLogger(__name__)
 
 SKILLS_REPO = "odoo-ps/ps-ai-skills"
 """Repository holding the PS agent skills."""
+
+_REPOSITORY_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*")
+"""What an extra skills repository may be called, as ``organization/name``.
+
+Its clone path is built from it and the agent sandbox mounts that path, so nothing may lead out of
+the repositories directory: no `..`, no `.`, no leading dot or dash, no other separator.
+"""
 
 # Global skills directory of each supported AI CLI, and whether that agent resolves a symlinked
 # skill directory. Antigravity (its IDE and the 'agy' CLI) reads the files directly and does not
@@ -312,7 +320,8 @@ def extra_skill_repositories(config) -> list[str]:
     """Return the user-configured extra skill repositories, as validated ``organization/name``.
 
     The built-in PS repository is dropped if listed - it is always installed anyway - and entries
-    not shaped like ``organization/name`` are skipped with a warning rather than failing a run.
+    not shaped like ``organization/name`` (see :data:`_REPOSITORY_NAME`) are skipped with a warning
+    rather than failing a run.
     """
     repos: list[str] = []
 
@@ -320,7 +329,7 @@ def extra_skill_repositories(config) -> list[str]:
         if repo == SKILLS_REPO:
             continue  # the built-in repository, installed unconditionally
 
-        if repo.count("/") != 1 or not all(repo.split("/")):
+        if not _REPOSITORY_NAME.fullmatch(repo):
             logger.warning(f"Ignoring invalid skills repository {repo!r}: expected 'organization/name'.")
             continue
 
@@ -353,6 +362,20 @@ def _refresh_repository(odev, repo: str, pull: bool):
     return git
 
 
+def _managed_roots(odev, config, extras: list[str]) -> list[Path]:
+    """Return the directories our skill links point into, to tell them from anyone else's.
+
+    Only the exact `skills` directories of the clones we install from count, never the whole
+    repositories directory: a link the user made to another clone there is not ours to prune. The
+    extra repositories a previous run installed from are listed too, so that the links of one
+    dropped from the config are pruned on the next run. The worktrees directory, where the
+    version skills live, is always listed, so those of a '-V' no longer passed are pruned as well.
+    """
+    previous = [repo for repo in config.skills.installed_repositories if _REPOSITORY_NAME.fullmatch(repo)]
+    repos = dict.fromkeys([SKILLS_REPO, *extras, *previous])
+    return [*(skills_clone_path(odev, repo) / "skills" for repo in repos), odev.home_path / "worktrees"]
+
+
 def ensure_skills(odev, config, required: list[str], version: str | None = None, refresh: bool = True) -> None:
     """Install the skills a command needs into the supported agents, from git and the Odoo source.
 
@@ -383,7 +406,9 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None,
 
         # Every skill of a user-configured repository is installed, not only the required ones:
         # a repository is added here precisely to bring its own skills in.
-        for repo in extra_skill_repositories(config):
+        extras = extra_skill_repositories(config)
+
+        for repo in extras:
             try:
                 extra = _refresh_repository(odev, repo, pull)
             except Exception as e:  # noqa: BLE001 - a broken extra repo must not sink the others
@@ -402,12 +427,9 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None,
         if pull:
             config.skills.date = datetime.now()
 
-        # Managed roots are every directory our skill links may point into, always listed in full
-        # rather than only for this run's repositories and version: every skill clone - the built-in
-        # one and the configured extras alike - sits directly under the repositories directory, and
-        # the version skills under the worktrees one. Listing both unconditionally lets a skill a
-        # previous run linked in be pruned once it is no longer wanted here - a repository dropped
-        # from the config, a skill disabled, or a '-V' no longer passed.
-        install_skills(skills, Path.home(), [odev.config.paths.repositories, odev.home_path / "worktrees"])
+        install_skills(skills, Path.home(), _managed_roots(odev, config, extras))
+
+        if config.skills.installed_repositories != extras:
+            config.skills.installed_repositories = extras
     except Exception as e:  # noqa: BLE001
         logger.warning(f"Could not install the {SKILLS_REPO!r} skills: {e}")
