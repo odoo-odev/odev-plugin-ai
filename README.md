@@ -61,7 +61,7 @@ select your preferred LLM provider and enter the corresponding API key.
 
 ## Commands
 
-The plugin adds one standalone command and enhances three existing `odev` commands with an `--ai` flag. All of them
+The plugin adds standalone commands and enhances three existing `odev` commands with an `--ai` flag. All of them
 launch a CLI AI agent sandboxed with `bwrap`, pre-loaded with the relevant [skills](#skills).
 
 | Command | Description |
@@ -69,6 +69,7 @@ launch a CLI AI agent sandboxed with `bwrap`, pre-loaded with the relevant [skil
 | `odev ai [<database>] <prompt...>` | Launch an interactive AI CLI agent on an optional local database. Everything after the (optional) database name is taken as the prompt, so `odev ai "fix the failing test in sale"` works as written. |
 | `odev run --ai [<database>]` | Run Odoo and, if the startup/installation fails, hand the logs to the agent to diagnose and fix. |
 | `odev test --ai [<database>]` | Run Odoo tests and let the agent fix the failures, following the rules in the `test_skill`. |
+| `odev ai-scan [<paths>...] [--format text\|json]` | Scan folders and files for secrets with gitleaks; see [Secret scan](#secret-scan). |
 | `odev pre-commit --ai [--run]` | Run `pre-commit` checks and let the agent fix the reported issues, then commit the fixes. `--run` runs the checks without the agent. |
 
 ### Common options
@@ -82,11 +83,37 @@ These options are shared by every AI command above (and by the commands that oth
 | `--model <model>` | The specific model to use for the chosen agent. |
 | `-y`, `--yolo` | Automatically accept all AI commands (YOLO mode). |
 | `-H`, `--headless` | Run the agent non-interactively; nothing is asked on the terminal. |
+| `--keep-db[=<name>]` | When the session is closed normally, save the database the agent worked on as a local database (`<name>`, else `<database>-ai`, or the database itself when its name already ends with `-ai`). A database of that name is replaced, so running again on the same name keeps one up-to-date copy instead of piling up new ones; it is only dropped once the copy is complete, and an Odoo server still connected to it is disconnected. The filestore is not copied. Without it the session's database is thrown away. |
 | `--resume [<id>]` | Resume a previous session, by id or `latest`. Bare `--resume` resumes the latest session of the working directory. |
 | `-E`, `--edit` | Open the prompt in `$EDITOR` before sending it; save it empty to abort the run. |
 | `-d`, `--dirs <dirs>` | Comma-separated list of extra directories to mount read-write in the sandbox. |
 | `--sandbox` | Force the agent to run in a throwaway playground instead of the current directory. |
 | `-V`, `--version <version>` | Launch the agent in the worktree of a specific Odoo version (e.g. `17.0`, `saas-17.2`, `master`) instead of a database's repository. The worktree is created and updated automatically, and the version's own skills are loaded. |
+
+## Secret scan
+
+Before the agent starts, `gitleaks detect --no-git --redact --report-format json` runs on every folder the sandbox
+mounts (working directories, `--dirs`, read-only binds). Findings are shown as `rule: file:line` only — secret values
+are never printed, not even masked.
+
+- Findings: you are asked to confirm; a `--headless` run does not start.
+- [`gitleaks`](https://github.com/gitleaks/gitleaks#installing) missing: an error says nothing was scanned, and the run
+  goes on only after confirmation; a `--headless` run does not start.
+
+The same scan is available on its own, for a script or a GUI:
+
+```bash
+odev ai-scan [<paths>...] [--format text|json]   # the current directory by default
+```
+
+With `--format json`, stdout carries the JSON report and nothing else (logs go to stderr):
+
+```json
+{"status":"findings","scanned":["/path"],"findings":[{"rule":"aws-access-token","file":"/path/.env","line":3}],"failed":[]}
+```
+
+`status` is `clean`, `findings` or `unavailable` (gitleaks missing, nothing scanned); `failed` lists the paths that could
+not be scanned. Exit code: `0` clean, `1` findings, `2` gitleaks missing or a path could not be scanned.
 
 ## Skills
 

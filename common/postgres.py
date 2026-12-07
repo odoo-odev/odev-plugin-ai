@@ -7,7 +7,8 @@ import signal
 import subprocess
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from datetime import datetime
 from pathlib import Path
 
 from odev.common.logging import logging
@@ -37,6 +38,14 @@ _ORPHAN_MIN_AGE_SECONDS = 5 * 60
 # user's name collided with this one. No host login is ever called `odev`, so the
 # collision cannot happen and we need no special case for it.
 _BOOTSTRAP_SUPERUSER = "odev"
+
+
+# What a kept database may be called: it goes into SQL as an identifier and a literal, so nothing exotic.
+_DB_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}")
+
+# The host database a kept one is restored into before it takes its name, so a failed restore never
+# touches the database it replaces.
+_KEEP_STAGING_PREFIX = "odev-ai-keep-"
 
 
 class PostgresSandbox(OdevFrameworkMixin):
@@ -241,13 +250,7 @@ class PostgresSandbox(OdevFrameworkMixin):
         if not ephemeral:
             return None
 
-        # Discover host socket directory
-        candidates = [
-            Path("/var/run/postgresql"),  # Linux package default
-            Path("/tmp"),  # noqa: S108 - Homebrew default on macOS
-            Path("/private/tmp"),
-        ]
-        host_socket_dir = next((p for p in candidates if p.exists() and any(p.glob(".s.PGSQL.*"))), None)
+        host_socket_dir = self._host_socket_dir()
 
         pg_process = self._start_ephemeral_postgres(proxy_dir, pg_data_dir)
         if pg_process and database and host_socket_dir is not None:
@@ -258,6 +261,181 @@ class PostgresSandbox(OdevFrameworkMixin):
                     "the AI agent will initialize it as needed."
                 )
         return pg_process
+
+    @staticmethod
+    def _host_socket_dir() -> Path | None:
+        """Return the directory holding the host PostgreSQL's unix socket, if it has one."""
+        candidates = [
+            Path("/var/run/postgresql"),  # Linux package default
+            Path("/tmp"),  # noqa: S108 - Homebrew default on macOS
+            Path("/private/tmp"),
+        ]
+        return next((p for p in candidates if p.exists() and any(p.glob(".s.PGSQL.*"))), None)
+
+    @staticmethod
+    def default_keep_name(database: str) -> str:
+        """Return where `--keep-db` saves `database` when it is given no name.
+
+        `<database>-ai`, or `database` itself when it already is such a copy: a session started
+        on the database kept by an earlier one saves back over it instead of adding a copy of
+        the copy.
+        """
+        return database if database.endswith("-ai") else f"{database}-ai"
+
+    def keeper(self, database: str, name: str, ephemeral_socket_dir: Path) -> Callable[[], None]:
+        """Return the callable saving the session's `database` as `name` on the host when run.
+
+        An empty `name` stands for `default_keep_name(database)`.
+        """
+        return lambda: self.keep_database(database, name or self.default_keep_name(database), ephemeral_socket_dir)
+
+    def keep_database(self, database: str, name: str, ephemeral_socket_dir: Path) -> bool:
+        """Copy `database` of the ephemeral cluster into the host database `name`, replacing it.
+
+        Replacing is the point: each session saving to the same name keeps one database up to
+        date instead of piling up a dated copy per run. The copy is restored under a temporary
+        name first and only takes `name`'s place once complete, so a failed dump or restore
+        leaves the database there as it was. The filestore (attachments) is not copied.
+        """
+        host_socket_dir = self._host_socket_dir()
+        if host_socket_dir is None:
+            logger.warning("No host PostgreSQL socket found: the database of the session is not kept.")
+            return False
+        if not _DB_NAME.fullmatch(name):
+            logger.warning(f"{name!r} is not a database name odev can keep the session's database under.")
+            return False
+
+        user = Path.home().name
+        port = self._host_port(host_socket_dir)
+        staging = f"{_KEEP_STAGING_PREFIX}{os.getpid()}"
+        if not self._create_database(host_socket_dir, user, staging, port=port):
+            return False
+        error = self._restore_into_host(database, ephemeral_socket_dir, host_socket_dir, port, user, staging)
+        if error is not None:
+            logger.warning(f"Could not keep {database!r} as {name!r}: {error}")
+            self._drop_database(host_socket_dir, user, staging, port=port)
+            return False
+        return self._swap_in(host_socket_dir, port, user, staging, name)
+
+    def _restore_into_host(  # noqa: PLR0913 - both ends of the copy
+        self, database: str, ephemeral_socket_dir: Path, host_socket_dir: Path, port: str, user: str, target: str
+    ) -> str | None:
+        """Pipe `database` of the ephemeral cluster into the empty host database `target`.
+
+        Return None on success, else what went wrong.
+        """
+        dump = subprocess.Popen(  # noqa: S603 - validated database name and local pg_dump binary
+            [
+                self._get_pg_bin("pg_dump"),
+                "-h",
+                str(ephemeral_socket_dir),
+                "-p",
+                "5432",
+                "-U",
+                user,
+                "-d",
+                database,
+                "--no-owner",
+                "--no-privileges",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        restore = subprocess.Popen(  # noqa: S603 - validated database name and local psql binary
+            [
+                self._get_pg_bin("psql"),
+                "-h",
+                str(host_socket_dir),
+                "-p",
+                port,
+                "-d",
+                target,
+                "-v",
+                "ON_ERROR_STOP=1",
+            ],
+            stdin=dump.stdout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        dump.stdout.close()
+        _, restore_err = restore.communicate()
+        dump_err = dump.stderr.read()
+        dump.wait()
+        if restore.returncode != 0 or dump.returncode != 0:
+            return (restore_err or dump_err).decode().strip()
+        return None
+
+    def _swap_in(self, host_socket_dir: Path, port: str, user: str, staging: str, name: str) -> bool:
+        """Give the complete copy `staging` the name `name`, dropping the database it replaces.
+
+        An Odoo server still connected to that database is disconnected (`WITH (FORCE)`): the
+        developer asked for it to be replaced. When it cannot be dropped all the same, the copy
+        is kept next to it under a dated name rather than lost.
+        """
+        replaced = self._host_database_exists(host_socket_dir, port, name)
+        if replaced:
+            error = self._host_sql(host_socket_dir, port, user, f'DROP DATABASE "{name}" WITH (FORCE);')
+            if error is not None:
+                dated = f"{name[:47]}-{datetime.now():%Y%m%d-%H%M%S}"
+                logger.warning(f"Could not replace {name!r} ({error}): the session's database is kept as {dated!r}.")
+                name, replaced = dated, False
+        error = self._host_sql(host_socket_dir, port, user, f'ALTER DATABASE "{staging}" RENAME TO "{name}";')
+        if error is not None:
+            logger.warning(f"The session's database is kept as {staging!r}, it could not be renamed {name!r}: {error}")
+            return False
+        verb = "saved over" if replaced else "kept as"
+        logger.info(f"Database of the session {verb} {name!r} (`odev ai {name}` to go on with it).")
+        return True
+
+    def _host_sql(self, socket_dir: Path, port: str, user: str, statement: str) -> str | None:
+        """Run `statement` on the host PostgreSQL; return None on success, else its error."""
+        result = subprocess.run(  # noqa: S603 - validated database names and local psql binary
+            [
+                self._get_pg_bin("psql"),
+                "-h",
+                str(socket_dir),
+                "-p",
+                port,
+                "-U",
+                user,
+                "-d",
+                "postgres",
+                "-c",
+                statement,
+            ],
+            capture_output=True,
+            check=False,
+        )
+        return None if result.returncode == 0 else result.stderr.decode().strip()
+
+    def _drop_database(self, socket_dir: Path, user: str, database: str, port: str = "5432") -> None:
+        """Best-effort cleanup of a host database a failed restore leaves half-filled."""
+        self._host_sql(socket_dir, port, user, f'DROP DATABASE IF EXISTS "{database}";')
+
+    @staticmethod
+    def _host_port(host_socket_dir: Path) -> str:
+        """Return the port of the host PostgreSQL, read from the name of its socket."""
+        socket = next(host_socket_dir.glob(".s.PGSQL.*"), None)
+        return socket.name.rsplit(".", 1)[-1] if socket else "5432"
+
+    def _host_database_exists(self, host_socket_dir: Path, port: str, name: str) -> bool:
+        """Return whether the host PostgreSQL already has a database called `name`."""
+        result = subprocess.run(  # noqa: S603 - validated database name and local psql binary
+            [
+                self._get_pg_bin("psql"),
+                "-h",
+                str(host_socket_dir),
+                "-p",
+                port,
+                "-d",
+                "postgres",
+                "-tAc",
+                f"SELECT 1 FROM pg_database WHERE datname = '{name}'",
+            ],
+            capture_output=True,
+            check=False,
+        )
+        return result.stdout.strip() == b"1"
 
     def _clone_host_database(self, database: str, host_socket_dir: Path, ephemeral_socket_dir: Path) -> bool:
         """Clone a host database into the ephemeral cluster.
@@ -313,7 +491,7 @@ class PostgresSandbox(OdevFrameworkMixin):
             logger.info(f"Database {database!r} successfully cloned.")
             return True
 
-    def _create_database(self, socket_dir: Path, user: str, database: str) -> bool:
+    def _create_database(self, socket_dir: Path, user: str, database: str, port: str = "5432") -> bool:
         """Create a database in the ephemeral cluster."""
         try:
             subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
@@ -322,7 +500,7 @@ class PostgresSandbox(OdevFrameworkMixin):
                     "-h",
                     str(socket_dir),
                     "-p",
-                    "5432",
+                    port,
                     "-U",
                     user,
                     "-d",
