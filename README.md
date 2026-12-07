@@ -82,7 +82,7 @@ These options are shared by every AI command above (and by the commands that oth
 | `--model <model>` | The specific model to use for the chosen agent. |
 | `-y`, `--yolo` | Automatically accept all AI commands (YOLO mode). |
 | `-H`, `--headless` | Run the agent non-interactively; nothing is asked on the terminal. |
-| `--keep-db[=<name>]` | When the session is closed normally, save the database the agent worked on as a new local database (`<name>`, else `<database>-ai`, with a timestamp added when the name is taken: a database is never overwritten). The filestore is not copied. Without it the session's database is thrown away. |
+| `--keep-db[=<name>]` | When the session is closed normally, save the database the agent worked on as a local database (`<name>`, else `<database>-ai`, or the database itself when its name already ends with `-ai`). A database of that name is replaced, so running again on the same name keeps one up-to-date copy instead of piling up new ones; it is only dropped once the copy is complete, and an Odoo server still connected to it is disconnected. The filestore is not copied. Without it the session's database is thrown away. |
 | `--resume [<id>]` | Resume a previous session, by id or `latest`. Bare `--resume` resumes the latest session of the working directory. |
 | `-E`, `--edit` | Open the prompt in `$EDITOR` before sending it; save it empty to abort the run. |
 | `-d`, `--dirs <dirs>` | Comma-separated list of extra directories to mount read-write in the sandbox. |

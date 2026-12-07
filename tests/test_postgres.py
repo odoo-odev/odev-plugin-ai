@@ -56,33 +56,72 @@ def test_spares_young_dir(scan_root: Path):
 
 
 class _Host(PostgresSandbox):
-    """A sandbox whose host PostgreSQL is faked, to see which names `keep_database` settles on."""
+    """A sandbox whose host PostgreSQL is faked, to see what `keep_database` does to it."""
 
-    def __init__(self, existing: set[str]):
+    def __init__(self, existing: set[str], restore_error: str | None = None, drop_error: str | None = None):
         super().__init__()
-        self.existing = existing
+        self.existing = set(existing)
+        self.restore_error = restore_error
+        self.drop_error = drop_error
         self.created: list[str] = []
+        self.statements: list[str] = []
 
     def _host_database_exists(self, host_socket_dir, port, name):
         return name in self.existing
 
     def _create_database(self, socket_dir, user, database, port="5432"):
         self.created.append(database)
-        return False  # stops before any dump: only the name is under test
+        self.existing.add(database)
+        return True
+
+    def _restore_into_host(self, database, ephemeral_socket_dir, host_socket_dir, port, user, target):  # noqa: PLR0913
+        return self.restore_error
+
+    def _host_sql(self, socket_dir, port, user, statement):
+        self.statements.append(statement)
+        if statement.startswith('DROP DATABASE "') and self.drop_error:
+            return self.drop_error
+        return None
 
 
-def test_keep_database_never_reuses_a_host_database(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.fixture
+def host_socket(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (tmp_path / ".s.PGSQL.5432").touch()
     monkeypatch.setattr(PostgresSandbox, "_host_socket_dir", staticmethod(lambda: tmp_path))
+    return tmp_path
+
+
+def test_keep_database_replaces_the_one_of_that_name(host_socket: Path):
     host = _Host({"demo-ai"})
-    host.keeper("demo", "", tmp_path)()
-    assert len(host.created) == 1
-    assert host.created[0].startswith("demo-ai-") and host.created[0] != "demo-ai"
+    assert host.keeper("demo", "", host_socket)() is True
+    staging = host.created[0]
+    assert staging != "demo-ai"
+    assert host.statements == [
+        'DROP DATABASE "demo-ai" WITH (FORCE);',
+        f'ALTER DATABASE "{staging}" RENAME TO "demo-ai";',
+    ]
 
 
-def test_keep_database_refuses_an_exotic_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    (tmp_path / ".s.PGSQL.5432").touch()
-    monkeypatch.setattr(PostgresSandbox, "_host_socket_dir", staticmethod(lambda: tmp_path))
+def test_keep_database_saves_back_over_a_kept_database(host_socket: Path):
+    host = _Host({"demo-ai"})
+    host.keeper("demo-ai", "", host_socket)()
+    assert host.statements[-1].endswith('RENAME TO "demo-ai";')
+
+
+def test_keep_database_leaves_the_old_one_when_the_restore_fails(host_socket: Path):
+    host = _Host({"demo-ai"}, restore_error="boom")
+    assert host.keeper("demo", "", host_socket)() is False
+    assert host.statements == [f'DROP DATABASE IF EXISTS "{host.created[0]}";']
+
+
+def test_keep_database_keeps_a_dated_copy_when_the_old_one_cannot_be_dropped(host_socket: Path):
+    host = _Host({"demo-ai"}, drop_error="in use")
+    assert host.keeper("demo", "", host_socket)() is True
+    renamed_to = host.statements[-1].rsplit('"', 2)[-2]
+    assert renamed_to.startswith("demo-ai-") and renamed_to != "demo-ai"
+
+
+def test_keep_database_refuses_an_exotic_name(host_socket: Path):
     host = _Host(set())
-    assert host.keep_database("demo", "x'; DROP DATABASE demo; --", tmp_path) is False
+    assert host.keep_database("demo", "x'; DROP DATABASE demo; --", host_socket) is False
     assert host.created == []

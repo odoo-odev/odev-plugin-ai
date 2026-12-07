@@ -133,9 +133,10 @@ class AICommandMixin:
 
     keep_db = args.String(
         aliases=["--keep-db"],
-        description="Save the database the agent worked on as a new local database when the session ends "
-        "(`--keep-db=NAME`, or '<database>-ai' by default; never overwrites a database). Only when the "
-        "session is closed normally, and the attachments (filestore) are not copied.",
+        description="Save the database the agent worked on as a local database when the session ends "
+        "(`--keep-db=NAME`, or '<database>-ai' by default, the database itself when its name already ends "
+        "with '-ai'). A database of that name is replaced. Only when the session is closed normally, and "
+        "the attachments (filestore) are not copied.",
         default=None,
         nargs="?",
         const="",
