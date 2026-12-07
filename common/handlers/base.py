@@ -58,6 +58,13 @@ class BaseAgentHandler:
     answer: it reads its own store, and knows which of its sessions is resumable.
     """
 
+    exports_github_token: bool = True
+    """Whether the GitHub token of the user is handed to the agent as `GITHUB_TOKEN` / `GH_TOKEN`.
+
+    An agent that signs in with its own GitHub account must not get it: it would take the token
+    over its login, and fail when the token lacks the rights the agent needs.
+    """
+
     #: The flag adding text to the system prompt of this agent, if it has one. The note
     #: on the sandbox goes there when it can: it then reaches a session started without
     #: a prompt, and every resumed one. Otherwise it is prefixed to the prompt.

@@ -287,7 +287,7 @@ class AgentCLI(OdevFrameworkMixin):
 
             sandbox_path = self._build_sandbox_path(active_venv_path, host_home)
             env = {**self._build_env(host_home, sandbox_path, database), **mcp_setup.env}
-            secrets = self._setup_github_token()
+            secrets = self._setup_github_token() if self.handler.exports_github_token else []
 
             # Set up ephemeral PG (or pass-through to host PG) before the agent runs
             pg_sandbox = PostgresSandbox(headless=self.headless)

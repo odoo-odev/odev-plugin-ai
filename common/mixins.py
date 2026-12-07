@@ -284,19 +284,8 @@ class AICommandMixin:
                 self.config.ai.favorite_cli = favorite_cli
                 logger.info(f"Setting '{favorite_cli}' as your favorite AI CLI.")
 
-        if (
-            chosen_cli
-            and favorite_cli
-            and chosen_cli != favorite_cli
-            and not self.args.headless
-            and self.console.confirm(
-                f"Do you want to set '{chosen_cli}' as your new favorite AI CLI?",
-                default=False,
-            )
-        ):
-            self.config.ai.favorite_cli = chosen_cli
-            favorite_cli = chosen_cli
-
+        # An explicit --cli is a one-off choice: it does not ask to replace the favorite, which
+        # interrupted every start from a launcher (Odesk) passing --cli each time.
         return chosen_cli or favorite_cli or "claude"
 
     def _resolve_model(self) -> str:
