@@ -517,3 +517,26 @@ def test_ports_are_published_and_none_after_stop(tmp_path: Path) -> None:
     assert publisher.mapping == {}
     assert publisher._sync({port}) is False
     assert publisher.mapping == {}
+
+
+def test_github_tunnel_refuses_data_sent_with_the_connect(runtime_dir: Path) -> None:
+    """The TLS to GitHub is opened by the proxy: a ClientHello sent along with the CONNECT would be lost."""
+    session = netproxy.NetSession(
+        profile="",
+        allow=["github.com"],
+        deny=[],
+        github_token="secret",  # noqa: S106 - a test token
+        cwd="/w",
+        on_always=print,
+        interactive=False,
+    )
+    try:
+        client, peer = socket.socketpair()
+        try:
+            peer.sendall(b"CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n\x16\x03\x01hello")
+            session._handle(client)
+            assert peer.recv(4096).startswith(b"HTTP/1.1 400 Bad Request")
+        finally:
+            peer.close()
+    finally:
+        session.stop()

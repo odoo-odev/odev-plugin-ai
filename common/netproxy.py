@@ -1525,6 +1525,14 @@ class NetSession:
             _refuse(client, host, why)
             return
         if self.ca and (self.github_token or self.github_token_for_org) and host in GITHUB_HOSTS and port == 443:  # noqa: PLR2004 - HTTPS
+            if rest:
+                # The TLS is opened here, on the socket: bytes the client sent along with the
+                # CONNECT, before the 200, would never reach the handshake and it would hang.
+                self._log(f"refused {host}: data sent before the tunnel was open")
+                with contextlib.suppress(OSError):
+                    client.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                client.close()
+                return
             client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             self._github(client, host)
             return
