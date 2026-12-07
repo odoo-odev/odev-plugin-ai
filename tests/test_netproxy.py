@@ -446,6 +446,51 @@ def test_ports_file_is_not_written_through_a_symlink(runtime_dir: Path, tmp_path
         session.stop()
 
 
+def test_accept_goes_on_after_a_failed_accept(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed accept (too many open files) must not leave the agent without a network."""
+    monkeypatch.setattr(netproxy, "ACCEPT_RETRY_SECONDS", 0)
+    calls: list[int] = []
+    served: list[str] = []
+    done = threading.Event()
+
+    class FlakyServer:
+        def accept(self):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError(24, "Too many open files")
+            if len(calls) == 2:  # noqa: PLR2004 - the second call succeeds
+                return "client", None
+            self.closed = True
+            raise OSError(9, "closed")
+
+        def fileno(self) -> int:
+            return -1 if getattr(self, "closed", False) else 3
+
+    def handle(client: str) -> None:
+        served.append(client)
+        done.set()
+
+    netproxy._accept_forever(FlakyServer(), handle)  # type: ignore[arg-type]
+    assert done.wait(5)
+    assert served == ["client"]
+
+
+def test_session_files_are_kept_fresh(runtime_dir: Path) -> None:
+    """The temporary-files cleanup goes by date: a long run touches its socket now and then."""
+    import os  # noqa: PLC0415
+
+    session = netproxy.NetSession(profile="", allow=[], deny=[], github_token=None, cwd="/w", on_always=print)
+    try:
+        old = 1_000_000_000
+        os.utime(session.out_sock, (old, old))
+        os.utime(session.shared_dir, (old, old))
+        session.touch()
+        assert session.out_sock.stat().st_mtime > old
+        assert session.shared_dir.stat().st_mtime > old
+    finally:
+        session.stop()
+
+
 def test_runtime_root_of_another_user_is_refused(runtime_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """In a shared /tmp, a root someone else made first must neither be used nor read."""
     root = runtime_dir / "odev-ai-net"
@@ -565,3 +610,24 @@ def test_revoking_a_session_grant_leaves_the_config_alone(runtime_dir: Path) -> 
         assert removed == ["allowed.example"]
     finally:
         session.stop()
+
+
+def test_a_new_run_leaves_the_network_of_a_running_one(runtime_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each `odev ai` that starts deletes the leftovers of earlier runs: not a running session's network."""
+    import os  # noqa: PLC0415
+
+    from odev.plugins.odev_plugin_ai.common import postgres  # noqa: PLC0415
+
+    # Never the real /tmp: the cleanup would delete the folders of the runs going on there.
+    monkeypatch.setattr(tempfile, "tempdir", str(runtime_dir))
+    monkeypatch.setattr(postgres.PostgresSandbox, "_scan_dirs", staticmethod(lambda: [runtime_dir]))
+    session = netproxy.NetSession(profile="", allow=[], deny=[], github_token=None, cwd="/w", on_always=print)
+    try:
+        assert session.shared_dir.parent == runtime_dir
+        old = 1_000_000_000
+        os.utime(session.shared_dir, (old, old))
+        postgres.PostgresSandbox.cleanup_orphans()
+        assert session.out_sock.exists()
+    finally:
+        session.stop()
+    assert not session.shared_dir.exists()

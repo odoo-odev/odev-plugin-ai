@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import datetime
+import fcntl
 import fnmatch
 import functools
 import ipaddress
@@ -143,6 +144,12 @@ ASK_TIMEOUT = 60
 
 EPHEMERAL_PORT_START = 32768
 """Linux ephemeral port range start: internal IPC sockets (e.g. Antigravity, Node) bind here."""
+
+ACCEPT_RETRY_SECONDS = 0.2
+"""Pause after a failed accept (too many open files, say) before taking connections again."""
+
+KEEP_FRESH_SECONDS = 3600
+"""How often the session's files are touched, so the temporary-files cleanup leaves them."""
 
 MAX_HISTORY = 200
 """How many recent connection events are kept in memory for Odesk / `odev ai-net`."""
@@ -313,6 +320,23 @@ def _pipe(src: socket.socket, dst: socket.socket, half_close: bool = True) -> No
         if half_close:
             with contextlib.suppress(OSError):
                 dst.shutdown(socket.SHUT_WR)
+
+
+def _accept_forever(server: socket.socket, handle: Callable[[socket.socket], None]) -> None:
+    """Give each connection of ``server`` to ``handle``, in a thread, until ``server`` is closed.
+
+    A failed accept (too many open files, a connection gone before it was taken) is retried:
+    giving up would leave the agent without a network for the rest of the run.
+    """
+    while True:
+        try:
+            client, _ = server.accept()
+        except OSError:
+            if server.fileno() == -1:
+                return
+            time.sleep(ACCEPT_RETRY_SECONDS)
+            continue
+        threading.Thread(target=handle, args=(client,), daemon=True).start()
 
 
 def _splice(a: socket.socket, b: socket.socket) -> None:
@@ -591,18 +615,16 @@ class ApprovalHub:
                 self.clients = [c for c in self.clients if c not in dropped]
 
     def _accept(self) -> None:
-        while True:
-            try:
-                client, _ = self.server.accept()
-            except OSError:
-                return
-            try:
-                self._welcome(client)
-            except Exception:  # noqa: BLE001 - one client failing must not stop the others from connecting
-                with contextlib.suppress(OSError):
-                    client.close()
-                continue
-            threading.Thread(target=self._read, args=(client,), daemon=True).start()
+        _accept_forever(self.server, self._serve)
+
+    def _serve(self, client: socket.socket) -> None:
+        try:
+            self._welcome(client)
+        except Exception:  # noqa: BLE001 - one client failing must not stop the others from connecting
+            with contextlib.suppress(OSError):
+                client.close()
+            return
+        self._read(client)
 
     def _welcome(self, client: socket.socket) -> None:
         """Send the session and the pending asks, before any message that comes after them."""
@@ -1171,12 +1193,7 @@ class PortPublisher:
         return None
 
     def _accept(self, port: int, server: socket.socket) -> None:
-        while True:
-            try:
-                client, _ = server.accept()
-            except OSError:
-                return
-            threading.Thread(target=self._forward, args=(port, client), daemon=True).start()
+        _accept_forever(server, functools.partial(self._forward, port))
 
     def _forward(self, port: int, client: socket.socket) -> None:
         inner = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1237,6 +1254,11 @@ class NetSession:
         self.host_dir = root / self.id
         self.host_dir.mkdir(mode=0o700)
         self.shared_dir = Path(tempfile.mkdtemp(prefix="odev-ai-net-"))
+        # Locked for as long as the session runs: each `odev ai` that starts deletes the
+        # `odev-ai-*` folders of earlier runs that nobody holds, and without this one the
+        # agent's every connection would be dropped until it is restarted.
+        self._claim = os.open(self.shared_dir, os.O_RDONLY)
+        fcntl.flock(self._claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
         self.out_sock = self.shared_dir / "proxy.sock"
         self.in_sock = self.shared_dir / "ports.sock"
         self.relay_script = self.shared_dir / "netrelay.py"
@@ -1263,6 +1285,8 @@ class NetSession:
         threading.Thread(target=self._accept, daemon=True).start()
         self.publisher = PortPublisher(self.info_file, self.in_sock, {RELAY_PORT}, self._ports_changed)
         self._write_session_file()
+        self._stopped = threading.Event()
+        threading.Thread(target=self._keep_fresh, daemon=True).start()
 
     # --- what the sandbox gets ---
 
@@ -1350,6 +1374,7 @@ class NetSession:
     # --- lifecycle ---
 
     def stop(self) -> None:
+        self._stopped.set()
         self.publisher.stop()
         self.hub.close()
         with contextlib.suppress(OSError):
@@ -1357,6 +1382,26 @@ class NetSession:
         self.session_file.unlink(missing_ok=True)
         shutil.rmtree(self.host_dir, ignore_errors=True)
         shutil.rmtree(self.shared_dir, ignore_errors=True)
+        with contextlib.suppress(OSError):
+            os.close(self._claim)
+
+    def _keep_fresh(self) -> None:
+        """Touch the session's files every hour while it runs.
+
+        The system empties its temporary folders of what nobody touched for some days (10 in
+        Fedora's /tmp, 3 on macOS), Unix sockets included: the relay would then find no proxy,
+        and every connection of the agent would be dropped until it is restarted.
+        """
+        while not self._stopped.wait(KEEP_FRESH_SECONDS):
+            self.touch()
+
+    def touch(self) -> None:
+        """Mark the session's folders and files as used now."""
+        for folder in (self.shared_dir, self.host_dir):
+            with contextlib.suppress(OSError):
+                for path in (folder, *folder.iterdir(), self.session_file):
+                    with contextlib.suppress(OSError):
+                        os.utime(path)
 
     def _describe(self) -> dict:
         with self._history_lock:
@@ -1396,12 +1441,7 @@ class NetSession:
     # --- connections ---
 
     def _accept(self) -> None:
-        while True:
-            try:
-                client, _ = self.server.accept()
-            except OSError:
-                return
-            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+        _accept_forever(self.server, self._handle)
 
     def _record_event(self, kind: str, host: str, port: int, source: str) -> None:
         entry = {"ts": time.strftime("%H:%M:%S"), "kind": kind, "host": host, "port": port, "source": source}

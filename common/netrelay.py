@@ -23,11 +23,24 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 
 BUFFER = 65536
 MAX_PORT_LINE = 32
 MAX_PORT = 65535
+ACCEPT_RETRY_SECONDS = 0.2
+
+
+def _accept(server: socket.socket) -> socket.socket:
+    """The next connection of ``server``, retrying a failed accept (too many open files, a
+    connection gone before it was taken): giving up would cut the agent off for the rest of the run.
+    """
+    while True:
+        try:
+            return server.accept()[0]
+        except OSError:
+            time.sleep(ACCEPT_RETRY_SECONDS)
 
 
 def _pipe(src: socket.socket, dst: socket.socket) -> None:
@@ -56,7 +69,7 @@ def _serve_out(port: int, out_sock: str) -> None:
     """Forward every connection to the in-sandbox proxy port to the host proxy socket."""
     server = socket.create_server(("127.0.0.1", port), reuse_port=False)
     while True:
-        client, _ = server.accept()
+        client = _accept(server)
         with contextlib.suppress(OSError):
             client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
@@ -92,7 +105,7 @@ def _serve_in(in_sock: str) -> None:
     os.chmod(in_sock, 0o600)
     server.listen(64)
     while True:
-        host_conn, _ = server.accept()
+        host_conn = _accept(server)
 
         def handle(host_conn: socket.socket = host_conn) -> None:
             try:
