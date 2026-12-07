@@ -14,7 +14,7 @@ import re
 import shutil
 from pathlib import Path
 
-from odev.common import args
+from odev.common import args, progress
 from odev.common.console import console
 from odev.common.databases.local import LocalDatabase
 from odev.common.logging import logging
@@ -547,7 +547,13 @@ class AICommandMixin:
         Findings are shown by rule, file and line only. The same scan is available on its own as
         ``odev ai-scan``.
         """
-        report = build_report([*sandbox_dirs, *extra_dirs, *(str(f) for f in self.args.scan_files)])
+        # odev's Odoo worktrees hold the Odoo source: only what was added or changed in them is
+        # scanned, as reading all of it keeps gitleaks busy for minutes on a run started with -V.
+        with progress.spinner("Checking the folders the agent will see for secrets"):
+            report = build_report(
+                [*sandbox_dirs, *extra_dirs, *(str(f) for f in self.args.scan_files)],
+                trusted=[self.odev.worktrees_path],
+            )
 
         if report["status"] == "unavailable":
             return self._confirm_secret_scan(

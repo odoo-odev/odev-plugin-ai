@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -99,6 +100,7 @@ def command(monkeypatch, *, headless=False, allow=False, answer=False):
     cmd = SimpleNamespace(
         args=SimpleNamespace(headless=headless, allow_secrets=allow, scan_files=[]),
         console=SimpleNamespace(confirm=lambda *a, **k: answer),
+        odev=SimpleNamespace(worktrees_path=Path("/nonexistent/worktrees")),
     )
     cmd._confirm_secret_scan = AICommandMixin._confirm_secret_scan.__get__(cmd)
     return cmd
@@ -108,10 +110,10 @@ def command(monkeypatch, *, headless=False, allow=False, answer=False):
     ("headless", "allow", "answer", "expected"),
     [(True, False, True, False), (True, True, False, True), (False, False, True, True), (False, False, False, False)],
 )
-def test_findings_gate(monkeypatch, tmp_path, headless, allow, answer, expected):  # noqa: PLR0913, PLR0917
+def test_findings_gate(monkeypatch, tmp_path, headless, allow, answer, expected):  # noqa: PLR0913
     cmd = command(monkeypatch, headless=headless, allow=allow, answer=answer)
     report = {"status": "findings", "failed": [], "findings": [{"rule": "r", "file": "f", "line": 1}]}
-    monkeypatch.setattr("odev.plugins.odev_plugin_ai.common.mixins.build_report", lambda paths: report)
+    monkeypatch.setattr("odev.plugins.odev_plugin_ai.common.mixins.build_report", lambda paths, **k: report)
     assert AICommandMixin._ensure_no_secrets(cmd, [str(tmp_path)], []) is expected
 
 
@@ -119,6 +121,61 @@ def test_missing_gitleaks_blocks_headless(monkeypatch, tmp_path):
     cmd = command(monkeypatch, headless=True)
     monkeypatch.setattr(
         "odev.plugins.odev_plugin_ai.common.mixins.build_report",
-        lambda paths: {"status": "unavailable", "failed": [], "findings": []},
+        lambda paths, **k: {"status": "unavailable", "failed": [], "findings": []},
     )
     assert AICommandMixin._ensure_no_secrets(cmd, [str(tmp_path)], []) is False
+
+
+def git(repo, *args):
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)  # noqa: S603, S607
+
+
+@pytest.fixture
+def worktree(tmp_path):
+    """An odev-like worktree: one git checkout with every kind of uncommitted file, and a loose file."""
+    root = tmp_path / "worktrees" / "20.0"
+    repo = root / "odoo"
+    repo.mkdir(parents=True)
+    git(repo, "init", "-q")
+    (repo / ".gitignore").write_text(".env\nnode_modules/\n")
+    (repo / "committed.py").write_text("x = 1\n")
+    (repo / "changed.py").write_text("y = 1\n")
+    git(repo, "add", ".")
+    git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+    (repo / "changed.py").write_text("y = 2\n")
+    (repo / "addons").mkdir()
+    (repo / "addons" / "new.py").write_text("z = 1\n")
+    (repo / ".env").write_text("KEY=1\n")
+    (repo / "node_modules").mkdir()
+    (repo / "node_modules" / "dep.js").write_text("1\n")
+    (root / "notes.txt").write_text("hello\n")
+    return root
+
+
+def test_uncommitted_files_leave_committed_code_out(worktree):
+    files = {f.relative_to(worktree).as_posix() for f in secret_scan._uncommitted_files(worktree)}
+    assert files == {"odoo/changed.py", "odoo/addons/new.py", "odoo/.env", "notes.txt"}
+
+
+def test_scan_uncommitted_reports_real_paths(monkeypatch, worktree):
+    seen = []
+
+    def fake_scan(path):
+        seen.extend(sorted(p.relative_to(path).as_posix() for p in Path(path).rglob("*") if p.is_file()))
+        return [secret_scan.Finding("generic-api-key", str(Path(path) / "odoo" / ".env"), 1)]
+
+    monkeypatch.setattr(secret_scan, "scan_path", fake_scan)
+    findings = secret_scan.scan_uncommitted(worktree)
+    assert "odoo/committed.py" not in seen
+    assert "odoo/.env" in seen
+    assert findings == [secret_scan.Finding("generic-api-key", str(worktree / "odoo" / ".env"), 1)]
+
+
+def test_trusted_roots_only_narrow_what_is_under_them(monkeypatch, tmp_path, worktree):
+    calls = []
+    monkeypatch.setattr(secret_scan, "scan_path", lambda path: calls.append(("full", str(path))) or [])
+    monkeypatch.setattr(secret_scan, "scan_uncommitted", lambda path: calls.append(("narrow", str(path))) or [])
+    other = tmp_path / "project"
+    other.mkdir()
+    secret_scan.scan_paths([worktree, other], trusted=[tmp_path / "worktrees"])
+    assert calls == [("narrow", str(worktree)), ("full", str(other))]
