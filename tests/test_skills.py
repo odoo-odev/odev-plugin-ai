@@ -24,8 +24,8 @@ import pytest
 from odev.plugins.odev_plugin_ai.common.skills import (
     MANAGED_MARKER,
     NPM_LOCK,
-    SKILLS_REPO,
     SKILL_TARGETS,
+    SKILLS_REPO,
     _skills_in,
     install_skills,
     prune_npm_install,
@@ -276,3 +276,29 @@ def test_foreign_link_survives_pruning(pruned: SimpleNamespace) -> None:
 def test_agy_user_copy_survives_pruning(pruned: SimpleNamespace) -> None:
     """Pruning never touches an unmarked copy the user owns in a copy-only agent."""
     assert (pruned.agy_dir / "mine" / "SKILL.md").exists()
+
+
+def _version_command(monkeypatch: pytest.MonkeyPatch, cwd_version: str | None) -> SimpleNamespace:
+    from odev.plugins.odev_plugin_ai.common.mixins import AICommandMixin  # noqa: PLC0415
+
+    cmd = SimpleNamespace(args=SimpleNamespace(version=None))
+    cmd._version_from_cwd = lambda: cwd_version
+    cmd._skills_version = AICommandMixin._skills_version.__get__(cmd)
+    return cmd
+
+
+def test_skills_version_falls_back_to_the_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A module of 20.0 in the current folder brings the 20.0 skills, as it does the 20.0 venv."""
+    assert _version_command(monkeypatch, "20.0")._skills_version(None, None) == "20.0"
+
+
+def test_skills_version_prefers_the_explicit_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _version_command(monkeypatch, "20.0")._skills_version(None, "18.0") == "18.0"
+
+
+def test_skills_version_ignores_the_checkout_with_a_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A database runs on its own version: the folder must not stand in for it."""
+    from odev.plugins.odev_plugin_ai.common import mixins  # noqa: PLC0415
+
+    monkeypatch.setattr(mixins, "LocalDatabase", lambda name: SimpleNamespace(exists=False, version=None))
+    assert _version_command(monkeypatch, "20.0")._skills_version("db", None) is None

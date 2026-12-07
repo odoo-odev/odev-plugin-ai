@@ -518,7 +518,8 @@ class AICommandMixin:
 
         A version named on the command line wins; failing that, the one of the database the run
         works on is used, so an agent gets that version's guidelines whether the developer spelled
-        the version out with ``-V`` or only pointed at a database.
+        the version out with ``-V`` or only pointed at a database. With neither, the checkout the
+        run stands in names it, as it does for the venv in :meth:`run_ai_agent`.
         """
         if version := version or self.args.version:
             return version
@@ -527,8 +528,10 @@ class AICommandMixin:
             db = LocalDatabase(database)
             if db.exists and db.version:
                 return str(db.version)
+            return None
 
-        return None
+        cwd_version = self._version_from_cwd()
+        return str(cwd_version) if cwd_version else None
 
     def run_ai_agent(  # noqa: PLR0913 - carries the full context of one agent run
         self,
