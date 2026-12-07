@@ -179,3 +179,17 @@ def test_trusted_roots_only_narrow_what_is_under_them(monkeypatch, tmp_path, wor
     other.mkdir()
     secret_scan.scan_paths([worktree, other], trusted=[tmp_path / "worktrees"])
     assert calls == [("narrow", str(worktree)), ("full", str(other))]
+
+
+def test_already_scanned_env_skips_redundant_scan(monkeypatch, tmp_path):
+    child = tmp_path / "proj"
+    child.mkdir()
+    monkeypatch.setenv("ODEV_SCANNED_DIRS", str(tmp_path))
+    called = []
+    monkeypatch.setattr(
+        "odev.plugins.odev_plugin_ai.common.mixins.build_report",
+        lambda paths, **k: called.append(paths) or {"status": "clean", "failed": [], "findings": []},
+    )
+    cmd = command(monkeypatch)
+    assert AICommandMixin._ensure_no_secrets(cmd, [str(child)], []) is True
+    assert called == []

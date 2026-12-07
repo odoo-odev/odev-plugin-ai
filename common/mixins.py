@@ -547,13 +547,28 @@ class AICommandMixin:
         Findings are shown by rule, file and line only. The same scan is available on its own as
         ``odev ai-scan``.
         """
+        # A launcher such as Odesk scans the folders itself before starting odev and lists them in
+        # ODEV_SCANNED_DIRS: scanning them again would only double the wait.
+        already_scanned = [
+            Path(p).resolve()
+            for p in os.environ.get("ODEV_SCANNED_DIRS", "").split(os.pathsep)
+            if p and Path(p).is_dir()
+        ]
+        pending_dirs = [
+            d
+            for d in [*sandbox_dirs, *extra_dirs]
+            if not any(
+                Path(d).resolve() == scanned or Path(d).resolve().is_relative_to(scanned) for scanned in already_scanned
+            )
+        ]
+        targets = [*pending_dirs, *(str(f) for f in self.args.scan_files)]
+        if not targets:
+            return True
+
         # odev's Odoo worktrees hold the Odoo source: only what was added or changed in them is
         # scanned, as reading all of it keeps gitleaks busy for minutes on a run started with -V.
         with progress.spinner("Checking the folders the agent will see for secrets"):
-            report = build_report(
-                [*sandbox_dirs, *extra_dirs, *(str(f) for f in self.args.scan_files)],
-                trusted=[self.odev.worktrees_path],
-            )
+            report = build_report(targets, trusted=[self.odev.worktrees_path])
 
         if report["status"] == "unavailable":
             return self._confirm_secret_scan(
