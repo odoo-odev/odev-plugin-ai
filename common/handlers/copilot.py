@@ -1,14 +1,74 @@
+import json
+import sys
 from pathlib import Path
+
+from odev.common.logging import logging
 
 from odev.plugins.odev_plugin_ai.common.mcp import McpSetup, is_remote, write_json
 
 from .base import BaseAgentHandler
 
 
+logger = logging.getLogger(__name__)
+
+SAVED_LOGIN_SETTING = "storeTokenPlaintext"
+"""The setting of Copilot CLI that keeps its login in `~/.copilot/config.json` rather than the system keyring."""
+
+
 class CopilotHandler(BaseAgentHandler):
     # Copilot CLI prefers GH_TOKEN over its own login, and a fine-grained token lacks "Copilot Requests".
     # `gh` still finds the account of the user in ~/.config/gh, which is shared with the sandbox.
     exports_github_token = False
+
+    def prepare_login(self, console, config, headless: bool) -> None:
+        """Offer to keep the Copilot login in `~/.copilot`, the only place the Linux sandbox can read it.
+
+        Copilot keeps its login in the system keyring, reached over D-Bus, which the Linux
+        sandbox does not let through: Copilot started there finds no login, and one made
+        there is not saved, so every session starts signed out. With `storeTokenPlaintext`
+        the login goes to `~/.copilot/config.json`, mounted in the sandbox, as Claude keeps
+        its own in `~/.claude`. macOS needs nothing: the sandbox there reaches the Keychain.
+        """
+        if not sys.platform.startswith("linux") or headless or config.offer_copilot_saved_login == "never":
+            return
+
+        path = self.host_home / ".copilot" / "settings.json"
+        settings = self._read_settings(path)
+        if settings is None or SAVED_LOGIN_SETTING in settings:
+            return  # unreadable, or the user already chose either way
+
+        logger.info(
+            """Copilot keeps your login in the system keyring, which the AI agent's sandbox cannot reach:
+            in the sandbox, Copilot asks you to log in at every start.
+            odev can have Copilot keep it in ~/.copilot instead, as Claude does in ~/.claude.
+            The login is then a plain file of your home folder, readable by anything running as you."""
+        )
+        if not console.confirm("Keep the Copilot login in ~/.copilot?", default=True):
+            config.offer_copilot_saved_login = "never"
+            logger.info(
+                "You will not be asked again. To be asked again: `odev config ai.offer_copilot_saved_login ask`."
+            )
+            return
+
+        settings[SAVED_LOGIN_SETTING] = True
+        try:
+            write_json(path, settings)
+        except OSError as e:
+            logger.warning(f"Could not change the Copilot settings in {path}: {e}")
+            return
+        logger.info("Log in once with /login in Copilot: the login is then kept for the next sessions.")
+
+    @staticmethod
+    def _read_settings(path: Path) -> dict | None:
+        """The Copilot settings in ``path``, empty when there are none yet, None when they cannot be read."""
+        if not path.exists():
+            return {}
+        try:
+            settings = json.loads(path.read_text())
+        except (OSError, ValueError) as e:
+            logger.debug(f"Could not read the Copilot settings in {path}, left as they are: {e}")
+            return None
+        return settings if isinstance(settings, dict) else None
 
     def get_config_dirs(self):
         return [".copilot", ".config/github-copilot", ".config/gh"]
