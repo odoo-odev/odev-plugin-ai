@@ -13,6 +13,7 @@ import subprocess
 import sys
 from abc import ABC, abstractmethod
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -57,6 +58,8 @@ class ExecutionSpec:
     odoo_filestore: Path | None = None
     primary_dirs: list[Path] | None = None
     mcp_servers: dict | None = None
+    keep_db: Callable[[], None] | None = None
+    """Saves the session's database to the host; run while the ephemeral cluster is still up."""
 
 
 class Sandbox(OdevFrameworkMixin, ABC):
@@ -507,6 +510,19 @@ class Sandbox(OdevFrameworkMixin, ABC):
         for path_to_clean in paths:
             with contextlib.suppress(Exception):
                 shutil.rmtree(path_to_clean)
+
+    def _end_pg(self, spec: ExecutionSpec) -> None:
+        """Keep the session's database when asked to, then stop the ephemeral cluster.
+
+        Reached only when the run ends through odev (the agent exited, failed or was
+        interrupted): a session killed outright leaves nothing to keep.
+        """
+        if spec.keep_db is not None and spec.pg_process is not None:
+            try:
+                spec.keep_db()
+            except Exception as e:  # noqa: BLE001 - the cluster must still be stopped, whatever the dump died of
+                logger.warning(f"Could not keep the database of the session: {e}")
+        self._terminate_pg(spec.pg_process)
 
     @staticmethod
     def _terminate_pg(pg_process: subprocess.Popen | None) -> None:
