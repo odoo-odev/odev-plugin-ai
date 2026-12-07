@@ -14,7 +14,7 @@ import re
 import shutil
 from pathlib import Path
 
-from odev.common import args
+from odev.common import args, progress
 from odev.common.console import console
 from odev.common.databases.local import LocalDatabase
 from odev.common.logging import logging
@@ -23,6 +23,7 @@ from odev.common.version import OdooVersion
 from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
 from odev.plugins.odev_plugin_ai.common.handlers.base import which_agent
 from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
+from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report
 from odev.plugins.odev_plugin_ai.common.skills import ensure_skills
 
 
@@ -513,6 +514,45 @@ class AICommandMixin:
 
         return [str(target_dir)]
 
+    def _ensure_no_secrets(self, sandbox_dirs: list[str], extra_dirs: list[str]) -> bool:
+        """Scan the folders the sandbox mounts for secrets; return False to abort.
+
+        Findings are shown by rule, file and line only, as ``odev ai-scan`` does. When something is
+        found or gitleaks is missing, the user is asked whether to go on; a headless run, with no one
+        to ask, does not start.
+        """
+        # A launcher such as Odesk scans the folders itself before starting odev and lists them in
+        # ODEV_SCANNED_DIRS: scanning them again would only double the wait.
+        already_scanned = [
+            Path(p).resolve()
+            for p in os.environ.get("ODEV_SCANNED_DIRS", "").split(os.pathsep)
+            if p and Path(p).is_dir()
+        ]
+        targets = [
+            d
+            for d in [*sandbox_dirs, *extra_dirs]
+            if not any(
+                Path(d).resolve() == scanned or Path(d).resolve().is_relative_to(scanned) for scanned in already_scanned
+            )
+        ]
+        if not targets:
+            return True
+
+        # odev's Odoo worktrees hold the Odoo source: only what was added or changed in them is
+        # scanned, as reading all of it keeps gitleaks busy for minutes on a run started with -V.
+        with progress.spinner("Checking the folders the agent will see for secrets"):
+            report = build_report(targets, trusted=[self.odev.worktrees_path])
+
+        log_report(report)
+        if report["status"] == "clean":
+            return True
+
+        if self.args.headless:
+            logger.error("Refusing to start headless without a clean secret scan.")
+            return False
+
+        return self.console.confirm("Start the agent anyway?", default=False)
+
     def _skills_version(self, database: str | None, version: str | None) -> str | None:
         """Resolve the Odoo version whose source skills to add, explicit or inferred.
 
@@ -551,6 +591,10 @@ class AICommandMixin:
             if not should_clone:
                 database = None
 
+        extra_dirs = [str(d) for d in self.args.dirs]
+        if not self._ensure_no_secrets(sandbox_dirs, [*extra_dirs, *(extra_ro_bind_dirs or [])]):
+            return False
+
         agent = self.get_ai_agent()
 
         agent.handler.ensure_skills_discoverable()
@@ -559,7 +603,7 @@ class AICommandMixin:
         return agent.run(
             prompt,
             sandbox_dirs=sandbox_dirs,
-            extra_bind_dirs=[str(d) for d in self.args.dirs] or None,
+            extra_bind_dirs=extra_dirs or None,
             extra_ro_bind_dirs=extra_ro_bind_dirs,
             mcp_servers=mcp_servers,
             database=database,
