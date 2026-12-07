@@ -313,3 +313,49 @@ def test_headless_run_does_not_pull(skills_git: SimpleNamespace) -> None:
     _refresh_repository(skills_git.odev, skills_git.config, refresh=False)
     assert skills_git.calls == []
     assert skills_git.config.skills.date is None
+
+
+def _version_command(monkeypatch: pytest.MonkeyPatch, cwd_version: str | None) -> SimpleNamespace:
+    from odev.plugins.odev_plugin_ai.common.mixins import AICommandMixin  # noqa: PLC0415
+
+    cmd = SimpleNamespace(args=SimpleNamespace(version=None))
+    cmd._version_from_cwd = lambda: cwd_version
+    cmd._skills_version = AICommandMixin._skills_version.__get__(cmd)
+    return cmd
+
+
+def test_skills_version_falls_back_to_the_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A module of 20.0 in the current folder brings the 20.0 skills, as it does the 20.0 venv."""
+    assert _version_command(monkeypatch, "20.0")._skills_version(None, None) == "20.0"
+
+
+def test_skills_version_prefers_the_explicit_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _version_command(monkeypatch, "20.0")._skills_version(None, "18.0") == "18.0"
+
+
+def test_skills_version_ignores_the_checkout_with_a_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A database runs on its own version: the folder must not stand in for it."""
+    from odev.plugins.odev_plugin_ai.common import mixins  # noqa: PLC0415
+
+    monkeypatch.setattr(mixins, "LocalDatabase", lambda name: SimpleNamespace(exists=False, version=None))
+    assert _version_command(monkeypatch, "20.0")._skills_version("db", None) is None
+
+
+def test_version_skills_are_announced(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Adding an Odoo version's own skills is said, so a run shows which guidelines the agent got."""
+    from odev.plugins.odev_plugin_ai.common import skills as module  # noqa: PLC0415
+
+    _make_skill(tmp_path / "odoo" / "skills" / "odoo-git")
+    messages: list[str] = []
+    monkeypatch.setattr(module, "_refresh_repository", lambda *a, **k: SimpleNamespace(path=tmp_path / "ps"))
+    monkeypatch.setattr(module, "_version_skills_root", lambda odev, version: tmp_path / "odoo" / "skills")
+    monkeypatch.setattr(module, "install_skills", lambda *a, **k: None)
+    monkeypatch.setattr(module.logger, "info", messages.append)
+    config = SimpleNamespace(
+        skills=SimpleNamespace(is_refresh_needed=lambda: False, disabled=[], branch="", repositories=[])
+    )
+    odev = SimpleNamespace(config=SimpleNamespace(paths=SimpleNamespace(repositories=tmp_path)), home_path=tmp_path)
+
+    module.ensure_skills(odev, config, [], version="20.0")
+
+    assert messages == ["Adding the skills of Odoo 20.0: odoo-git"]

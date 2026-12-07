@@ -353,7 +353,11 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None,
         skills = {name: path for name, path in _skills_in(git.path / "skills", disabled).items() if name in wanted}
 
         if version and (version_root := _version_skills_root(odev, version)):
-            skills.update(_skills_in(version_root, disabled))
+            version_skills = _skills_in(version_root, disabled)
+            skills.update(version_skills)
+
+            if version_skills:
+                logger.info(f"Adding the skills of Odoo {version}: {', '.join(version_skills)}")
 
         # The worktrees root is always a managed root, not only when a version is given: a run
         # without one must still prune the version skills a previous '-V' run linked in.
