@@ -32,7 +32,7 @@ ORG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$")
 
 API = "https://api.github.com"
 MANY_REPOSITORIES = 20
-"""Beyond this many repositories, a token is more than "the repositories the agent works on"."""
+"""Beyond this many private repositories, a token is more than "the repositories the agent works on"."""
 
 BROAD_SCOPES = ("repo", "workflow", "admin:org", "admin:repo_hook", "delete_repo", "write:org", "admin:public_key")
 
@@ -46,16 +46,25 @@ def _api(path: str, token: str) -> tuple[object, dict[str, str]]:
         return json.load(response), {k.lower(): v for k, v in response.headers.items()}
 
 
-def _can_write(repository: object) -> bool:
-    permissions = repository.get("permissions") if isinstance(repository, dict) else None
-    return bool(permissions and (permissions.get("push") or permissions.get("admin")))
+def _private_repository_count(token: str) -> int:
+    """How many private repositories the token reaches, in one request whatever their number.
+
+    One repository per page: the ``last`` page of the ``Link`` header is the count. A token on
+    "All repositories" of a big organisation reaches thousands, far past one page of 100.
+    """
+    repositories, headers = _api("/user/repos?visibility=private&per_page=1", token)
+    if match := re.search(r'[?&]page=(\d+)>;\s*rel="last"', headers.get("link", "")):
+        return int(match.group(1))
+    return len(repositories) if isinstance(repositories, list) else 0
 
 
 def audit_github_token(token: str) -> list[str]:
     """Warning codes for a token wider than the agent needs, empty when it looks right.
 
-    GitHub does not list the permissions of a fine-grained token: only write access to the code and
-    the number of repositories it reaches can be seen. The other permissions are not verifiable.
+    GitHub does not list the permissions of a fine-grained token: only the number of private
+    repositories it reaches can be seen. Write access cannot: the ``permissions`` of a repository are
+    the user's role there, which the token does not narrow (a read-only token of a user who can push
+    shows ``push``). Public repositories do not count either: every fine-grained token reads them all.
     """
     try:
         if not token.startswith("github_pat_"):
@@ -63,20 +72,11 @@ def audit_github_token(token: str) -> list[str]:
             scopes = {s.strip() for s in headers.get("x-oauth-scopes", "").split(",") if s.strip()}
             return ["classic", *(f"scope:{scope}" for scope in sorted(scopes & set(BROAD_SCOPES)))]
 
-        repositories, _ = _api("/user/repos?per_page=100", token)
+        count = _private_repository_count(token)
     except (urllib.error.URLError, OSError, ValueError):
         return ["unchecked"]
 
-    warnings = []
-    repositories = repositories if isinstance(repositories, list) else []
-
-    if any(_can_write(repo) for repo in repositories):
-        warnings.append("write_code")
-
-    if len(repositories) > MANY_REPOSITORIES:
-        warnings.append(f"many_repositories:{len(repositories)}")
-
-    return warnings
+    return [f"many_repositories:{count}"] if count > MANY_REPOSITORIES else []
 
 
 class AITokenCommand(Command):

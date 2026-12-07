@@ -55,15 +55,28 @@ def test_audit_warns_about_a_classic_token(monkeypatch: pytest.MonkeyPatch) -> N
     assert ai_token.audit_github_token("ghp_" + "a" * 36) == ["classic", "scope:repo"]
 
 
-def test_audit_warns_about_write_access_and_many_repositories(monkeypatch: pytest.MonkeyPatch) -> None:
-    repositories = [{"permissions": {"pull": True, "push": False}}] * 25 + [{"permissions": {"push": True}}]
-    monkeypatch.setattr(ai_token, "_api", lambda path, token: (repositories, {}))
+def test_audit_counts_every_private_repository_from_the_last_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A token on "All repositories" of a big organisation: the count goes far past one page."""
+    asked: list[str] = []
+    link = (
+        '<https://api.github.com/user/repos?visibility=private&per_page=1&page=2>; rel="next", '
+        '<https://api.github.com/user/repos?visibility=private&per_page=1&page=5731>; rel="last"'
+    )
 
-    assert ai_token.audit_github_token("github_pat_abc") == ["write_code", "many_repositories:26"]
+    def api(path: str, token: str) -> tuple[object, dict[str, str]]:
+        asked.append(path)
+        return [{"private": True}], {"link": link}
+
+    monkeypatch.setattr(ai_token, "_api", api)
+
+    assert ai_token.audit_github_token("github_pat_abc") == ["many_repositories:5731"]
+    assert asked == ["/user/repos?visibility=private&per_page=1"]
 
 
-def test_audit_accepts_a_read_only_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ai_token, "_api", lambda path, token: ([{"permissions": {"pull": True}}], {}))
+def test_audit_accepts_a_token_of_a_user_who_can_push(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The user's role is not the token's rights: a single repository, even with push, is fine."""
+    selected = [{"private": True, "permissions": {"pull": True, "push": True, "admin": True}}]
+    monkeypatch.setattr(ai_token, "_api", lambda path, token: (selected, {}))
 
     assert ai_token.audit_github_token("github_pat_abc") == []
 
