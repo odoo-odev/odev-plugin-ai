@@ -302,3 +302,23 @@ def test_skills_version_ignores_the_checkout_with_a_database(monkeypatch: pytest
 
     monkeypatch.setattr(mixins, "LocalDatabase", lambda name: SimpleNamespace(exists=False, version=None))
     assert _version_command(monkeypatch, "20.0")._skills_version("db", None) is None
+
+
+def test_version_skills_are_announced(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Adding an Odoo version's own skills is said, so a run shows which guidelines the agent got."""
+    from odev.plugins.odev_plugin_ai.common import skills as module  # noqa: PLC0415
+
+    _make_skill(tmp_path / "odoo" / "skills" / "odoo-git")
+    messages: list[str] = []
+    monkeypatch.setattr(module, "_refresh_repository", lambda *a, **k: SimpleNamespace(path=tmp_path / "ps"))
+    monkeypatch.setattr(module, "_version_skills_root", lambda odev, version: tmp_path / "odoo" / "skills")
+    monkeypatch.setattr(module, "install_skills", lambda *a, **k: None)
+    monkeypatch.setattr(module.logger, "info", messages.append)
+    config = SimpleNamespace(
+        skills=SimpleNamespace(is_refresh_needed=lambda: False, disabled=[], branch="", repositories=[])
+    )
+    odev = SimpleNamespace(config=SimpleNamespace(paths=SimpleNamespace(repositories=tmp_path)), home_path=tmp_path)
+
+    module.ensure_skills(odev, config, [], version="20.0")
+
+    assert messages == ["Adding the skills of Odoo 20.0: odoo-git"]
