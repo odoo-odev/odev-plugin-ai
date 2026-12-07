@@ -667,11 +667,12 @@ class AgentCLI(OdevFrameworkMixin):
             except Exception as e:  # noqa: BLE001 - the secret store may raise anything, the token is optional
                 logger.debug(f"Could not retrieve GitHub secret: {e}")
 
-        # Already logged in with `gh auth login`: nothing to ask. That account is the
-        # default one; an explicit org or profile has its own token, asked for below.
+        # Already logged in with `gh auth login`: nothing to ask, whatever the folder's org
+        # (found from its git origin, not chosen). A profile may be another account: it has
+        # its own token, asked for below.
         with contextlib.suppress(OSError, subprocess.SubprocessError):
-            if org or self.profile:
-                raise OSError("an org or profile does not borrow gh's own login")
+            if self.profile:
+                raise OSError("a profile does not borrow gh's own login")
             result = subprocess.run(
                 ["gh", "auth", "token"],  # noqa: S607 - found on PATH just above
                 capture_output=True,

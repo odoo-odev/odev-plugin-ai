@@ -88,6 +88,22 @@ def test_stored_malformed_token_falls_back_to_gh_login(monkeypatch: pytest.Monke
     assert secrets.invalidated
 
 
+def test_gh_login_is_used_in_a_folder_of_an_org_without_a_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A user logged in with `gh auth login` keeps it in a GitHub checkout, instead of being asked for a token."""
+    monkeypatch.setattr(agent_module.subprocess, "run", _gh_auth_token(VALID + "\n"))
+
+    assert AgentCLI._get_github_token(_agent(_Secrets("")), org="odoo") == VALID
+
+
+def test_a_profile_does_not_borrow_the_gh_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agent_module.subprocess, "run", _gh_auth_token(VALID + "\n"))
+    agent = _agent(_Secrets(""))
+    agent.profile = "perso"
+    agent._github_scope = "api:perso"
+
+    assert AgentCLI._get_github_token(agent) is None
+
+
 def test_malformed_gh_login_token_is_not_used(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(agent_module.subprocess, "run", _gh_auth_token(PASTED_LOG))
 
