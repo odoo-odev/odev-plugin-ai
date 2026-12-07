@@ -178,7 +178,7 @@ def test_trusted_roots_only_narrow_what_is_under_them(monkeypatch, tmp_path, wor
     other = tmp_path / "project"
     other.mkdir()
     secret_scan.scan_paths([worktree, other], trusted=[tmp_path / "worktrees"])
-    assert calls == [("narrow", str(worktree)), ("full", str(other))]
+    assert sorted(calls) == [("full", str(other)), ("narrow", str(worktree))]
 
 
 def test_already_scanned_env_skips_redundant_scan(monkeypatch, tmp_path):
@@ -193,3 +193,11 @@ def test_already_scanned_env_skips_redundant_scan(monkeypatch, tmp_path):
     cmd = command(monkeypatch)
     assert AICommandMixin._ensure_no_secrets(cmd, [str(child)], []) is True
     assert called == []
+
+
+def test_dedupe_drops_descendants(tmp_path):
+    child = tmp_path / "sub" / "project"
+    child.mkdir(parents=True)
+    sibling = tmp_path / "other"
+    sibling.mkdir()
+    assert secret_scan._dedupe_paths([str(child), str(tmp_path), str(sibling)]) == [str(tmp_path)]

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -32,6 +33,11 @@ SKIPPED_DIRS = (
     "target",
     "dist",
     "build",
+    r"\.next",
+    r"\.nuxt",
+    r"\.turbo",
+    r"\.parcel-cache",
+    r"\.cache",
     r"\.venv",
     "venv",
     "__pycache__",
@@ -39,6 +45,11 @@ SKIPPED_DIRS = (
     r"\.pytest_cache",
     r"\.mypy_cache",
     r"\.ruff_cache",
+    r"\.code-review-graph",
+    r"\.complexipy_cache",
+    r"\.import_linter_cache",
+    r"\.pyscn",
+    "coverage",
 )
 """Build and dependency directories skipped so gitleaks does not stall on compiled artifacts."""
 
@@ -110,6 +121,35 @@ def scan_path(path: str | Path) -> list[Finding]:
         Finding(rule=str(leak.get("RuleID", "")), file=str(leak.get("File", "")), line=int(leak.get("StartLine", 0)))
         for leak in leaks or []
     ]
+
+
+def _dedupe_paths(paths: list[str | Path]) -> list[str]:
+    """Return existing distinct paths, dropping any path already covered by an ancestor directory."""
+    resolved_dirs: list[Path] = []
+    kept: list[str] = []
+
+    candidates: list[tuple[int, str, Path]] = []
+    seen_raw: set[str] = set()
+    for p in paths:
+        raw = str(p)
+        if raw in seen_raw:
+            continue
+        seen_raw.add(raw)
+        path_obj = Path(raw)
+        if not path_obj.exists():
+            continue
+        resolved = path_obj.resolve()
+        candidates.append((len(resolved.parts), raw, resolved))
+
+    # Process shallower paths first so parent directories filter out their descendants.
+    for _, raw, resolved in sorted(candidates, key=lambda item: item[0]):
+        if any(resolved == parent or resolved.is_relative_to(parent) for parent in resolved_dirs):
+            continue
+        kept.append(raw)
+        if resolved.is_dir():
+            resolved_dirs.append(resolved)
+
+    return kept
 
 
 def _skipped(name: str) -> bool:
@@ -206,24 +246,40 @@ def _is_trusted(path: Path, trusted: list[Path]) -> bool:
 def scan_paths(paths: list[str | Path], trusted: list[Path] | None = None) -> tuple[list[Finding], list[str]]:
     """Scan every distinct existing path; return the findings and the paths that could not be scanned.
 
-    A directory under one of the ``trusted`` roots is scanned for its uncommitted files only, see
+    Descendants of an already-included directory are dropped and the rest are scanned in parallel. A
+    directory under one of the ``trusted`` roots is scanned for its uncommitted files only, see
     :func:`scan_uncommitted`.
     """
+    unique = _dedupe_paths(paths)
+    if not unique:
+        return [], []
+
     findings: list[Finding] = []
     failed: list[str] = []
 
-    for path in dict.fromkeys(str(p) for p in paths):
-        if not Path(path).exists():
-            continue
-
+    def _scan_one(path: str) -> tuple[str, list[Finding] | None]:
         try:
             if trusted and _is_trusted(Path(path), trusted):
-                findings.extend(scan_uncommitted(path))
-            else:
-                findings.extend(scan_path(path))
+                return path, scan_uncommitted(path)
+            return path, scan_path(path)
         except (ScanError, OSError) as error:
             logger.debug(error)
-            failed.append(path)
+            return path, None
+
+    if len(unique) == 1:
+        _, result = _scan_one(unique[0])
+        if result is None:
+            failed.append(unique[0])
+        else:
+            findings.extend(result)
+        return findings, failed
+
+    with ThreadPoolExecutor(max_workers=min(len(unique), 4)) as pool:
+        for path, result in pool.map(_scan_one, unique):
+            if result is None:
+                failed.append(path)
+            else:
+                findings.extend(result)
 
     return findings, failed
 
@@ -235,7 +291,7 @@ def build_report(paths: list[str | Path], trusted: list[Path] | None = None) -> 
     ``failed`` lists the paths gitleaks could not scan. Directories under the ``trusted`` roots are
     scanned for what their git checkouts do not hold committed, see :func:`scan_uncommitted`.
     """
-    scanned = list(dict.fromkeys(str(path) for path in paths if Path(path).exists()))
+    scanned = _dedupe_paths(paths)
 
     if not gitleaks_available():
         return {"status": "unavailable", "scanned": [], "findings": [], "failed": []}
