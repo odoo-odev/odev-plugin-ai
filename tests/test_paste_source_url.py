@@ -45,3 +45,25 @@ def test_nothing_said(monkeypatch):
 def test_not_a_url(monkeypatch):
     monkeypatch.setattr(paste.subprocess, "run", clipboard({"chromium/x-source-url": b"about:blank"}))
     assert paste.read_clipboard_source_url() is None
+
+
+def test_task_id_of_url():
+    assert paste.task_id_of_url(TASK) == "4567890"
+    assert paste.task_id_of_url("https://www.odoo.com/odoo/my-tasks/4567890") == "4567890"
+    assert paste.task_id_of_url("https://www.odoo.com/odoo/project.task/4567890/") == "4567890"
+    assert paste.task_id_of_url("https://www.odoo.com/my/tasks/4567890?access_token=abc") == "4567890"
+    assert paste.task_id_of_url("https://www.odoo.com/web#id=4567890&model=project.task&view_type=form") == "4567890"
+
+
+def test_task_id_of_url_no_task():
+    assert paste.task_id_of_url(None) is None
+    assert paste.task_id_of_url("https://www.odoo.com/odoo/project/123") is None
+    assert paste.task_id_of_url("https://acme.odoo.com/odoo/action-123/4567890") is None
+    assert paste.task_id_of_url("https://www.odoo.com/web#id=4567890&model=res.partner") is None
+    assert paste.task_id_of_url("https://example.com/tasks/4567890") is None
+
+
+def test_source_note():
+    assert paste.source_note(None) == ""
+    assert paste.source_note(TASK).startswith(f"Task: 4567890 ({TASK}).")
+    assert paste.source_note("https://example.com/page") == "Copied from: https://example.com/page"

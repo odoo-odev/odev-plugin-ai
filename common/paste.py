@@ -203,6 +203,53 @@ def read_clipboard_source_url() -> str | None:
     return None
 
 
+TASK_URL = re.compile(r"^https?://(?:www\.)?odoo\.com/\S*?task\S*?/(\d+)/?(?:[?#]\S*)?$")
+"""An odoo.com task as the browser shows it, in any of its views.
+
+``/odoo/project/12/tasks/345``, ``/odoo/my-tasks/345``, ``/my/tasks/345?access_token=…``:
+the id is the number closing a path that names tasks. A project, a database or any other
+odoo.com page names none, and gives no id rather than a wrong one.
+"""
+
+WEB_TASK_URL = re.compile(r"^https?://(?:www\.)?odoo\.com/web#\S*")
+"""The older ``/web#id=345&model=project.task`` form, whose fragment is read as a query."""
+
+
+def task_id_of_url(url: str | None) -> str | None:
+    """Return the id of the odoo.com task ``url`` points to, or None when it names no task."""
+    if not url:
+        return None
+
+    if match := TASK_URL.match(url.strip()):
+        return match.group(1)
+
+    if WEB_TASK_URL.match(url.strip()):
+        fragment = urllib.parse.parse_qs(urllib.parse.urlsplit(url.strip()).fragment)
+        if fragment.get("model") == ["project.task"] and (ids := fragment.get("id")) and ids[0].isdigit():
+            return ids[0]
+
+    return None
+
+
+def source_note(url: str | None) -> str:
+    """Return the line closing a pasted prompt with the page it came from, or "" without one.
+
+    Put after the task rather than in front of it: the agent reads the task first, then
+    where it lives. A task's id and link are what a branch, a commit tag or a pull request
+    refer to; stated here, the agent uses them instead of asking for what was just copied.
+    """
+    if not url:
+        return ""
+
+    if task_id := task_id_of_url(url):
+        return (
+            f"Task: {task_id} ({url}). Use this id and link wherever the task is referenced - branch name, "
+            "commit tag, pull request - rather than asking for them."
+        )
+
+    return f"Copied from: {url}"
+
+
 def _to_text(content: str) -> str:
     """Return the clipboard content as text, images kept as links.
 
