@@ -18,7 +18,7 @@ from odev.common import args
 from odev.common.commands import Command
 from odev.common.logging import logging
 
-from odev.plugins.odev_plugin_ai.common.secret_scan import build_report
+from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report
 
 
 logger = logging.getLogger(__name__)
@@ -65,14 +65,7 @@ class AIScanCommand(Command):
 
     @staticmethod
     def _print_text(report: dict) -> None:
-        if report["status"] == "unavailable":
-            logger.error("gitleaks is not installed (https://github.com/gitleaks/gitleaks#installing).")
-
-        for path in report["failed"]:
-            logger.error(f"Could not scan {path}.")
-
-        for finding in report["findings"]:
-            logger.warning(f"{finding['rule']}: {finding['file']}:{finding['line']}")
+        log_report(report)
 
         if report["status"] == "clean":
             logger.info("No secret found.")

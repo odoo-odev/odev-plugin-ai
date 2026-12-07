@@ -284,6 +284,23 @@ def scan_paths(paths: list[str | Path], trusted: list[Path] | None = None) -> tu
     return findings, failed
 
 
+def log_report(report: dict) -> None:
+    """Log what a report holds that needs attention: a missing gitleaks, paths not scanned, findings.
+
+    Findings are logged by rule, file and line only.
+    """
+    if report["status"] == "unavailable":
+        logger.error(
+            "gitleaks is not installed, nothing was scanned for secrets (https://github.com/gitleaks/gitleaks#installing)."
+        )
+
+    for path in report["failed"]:
+        logger.error(f"Could not scan {path} for secrets.")
+
+    for finding in report["findings"]:
+        logger.warning(f"{finding['rule']}: {finding['file']}:{finding['line']}")
+
+
 def build_report(paths: list[str | Path], trusted: list[Path] | None = None) -> dict:
     """Scan ``paths`` and return the report: what a command prints with ``--format json``.
 

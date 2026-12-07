@@ -95,23 +95,21 @@ def test_json_format_prints_only_the_report(monkeypatch, capsys, tmp_path):
     assert "log line" in captured.err
 
 
-def command(monkeypatch, *, headless=False, allow=False, answer=False):
+def command(monkeypatch, *, headless=False, answer=False):
     monkeypatch.setattr(secret_scan.shutil, "which", lambda name: "/bin/gitleaks")
-    cmd = SimpleNamespace(
-        args=SimpleNamespace(headless=headless, allow_secrets=allow, scan_files=[]),
+    return SimpleNamespace(
+        args=SimpleNamespace(headless=headless),
         console=SimpleNamespace(confirm=lambda *a, **k: answer),
         odev=SimpleNamespace(worktrees_path=Path("/nonexistent/worktrees")),
     )
-    cmd._confirm_secret_scan = AICommandMixin._confirm_secret_scan.__get__(cmd)
-    return cmd
 
 
 @pytest.mark.parametrize(
-    ("headless", "allow", "answer", "expected"),
-    [(True, False, True, False), (True, True, False, True), (False, False, True, True), (False, False, False, False)],
+    ("headless", "answer", "expected"),
+    [(True, True, False), (False, True, True), (False, False, False)],
 )
-def test_findings_gate(monkeypatch, tmp_path, headless, allow, answer, expected):  # noqa: PLR0913
-    cmd = command(monkeypatch, headless=headless, allow=allow, answer=answer)
+def test_findings_gate(monkeypatch, tmp_path, headless, answer, expected):
+    cmd = command(monkeypatch, headless=headless, answer=answer)
     report = {"status": "findings", "failed": [], "findings": [{"rule": "r", "file": "f", "line": 1}]}
     monkeypatch.setattr("odev.plugins.odev_plugin_ai.common.mixins.build_report", lambda paths, **k: report)
     assert AICommandMixin._ensure_no_secrets(cmd, [str(tmp_path)], []) is expected

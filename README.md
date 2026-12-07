@@ -88,18 +88,16 @@ These options are shared by every AI command above (and by the commands that oth
 | `-d`, `--dirs <dirs>` | Comma-separated list of extra directories to mount read-write in the sandbox. |
 | `--sandbox` | Force the agent to run in a throwaway playground instead of the current directory. |
 | `-V`, `--version <version>` | Launch the agent in the worktree of a specific Odoo version (e.g. `17.0`, `saas-17.2`, `master`) instead of a database's repository. The worktree is created and updated automatically, and the version's own skills are loaded. |
-| `--allow-secrets` | Start the agent even if the [secret scan](#secret-scan) finds secrets or cannot run. Without it, a headless run is blocked. |
-| `--scan-files <files>` | Comma-separated list of extra files (pasted or attached) to scan for secrets before the agent starts. |
 
 ## Secret scan
 
 Before the agent starts, `gitleaks detect --no-git --redact --report-format json` runs on every folder the sandbox
-mounts (working directories, `--dirs`, read-only binds) and on the files given with `--scan-files`. Findings are shown
-as `rule: file:line` only — secret values are never printed, not even masked.
+mounts (working directories, `--dirs`, read-only binds). Findings are shown as `rule: file:line` only — secret values
+are never printed, not even masked.
 
-- Findings: you are asked to confirm; a `--headless` run is blocked unless `--allow-secrets` is given.
-- [`gitleaks`](https://github.com/gitleaks/gitleaks#installing) missing: a warning says nothing was scanned, and the
-  run goes on only after confirmation (`--allow-secrets` to skip it, blocked when headless without it).
+- Findings: you are asked to confirm; a `--headless` run does not start.
+- [`gitleaks`](https://github.com/gitleaks/gitleaks#installing) missing: an error says nothing was scanned, and the run
+  goes on only after confirmation; a `--headless` run does not start.
 
 The same scan is available on its own, for a script or a GUI:
 
