@@ -979,6 +979,25 @@ def _github_request_authorization(host: str, sent: str | None, token: str | None
 # --- ports -------------------------------------------------------------------
 
 
+def _replace_file(path: Path, text: str) -> None:
+    """Write ``path`` in a folder the sandbox can write to, without writing through what it put there.
+
+    A plain write follows a symlink the sandbox put in place of the file (to ``~/.bashrc``,
+    say), and the host would overwrite its target. A new file made with ``O_EXCL`` (which
+    never follows a symlink) then renamed over the name only ever replaces the entry itself.
+    """
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 _STATE = 3
 """Column of the connection state in /proc/net/tcp."""
 
@@ -1277,7 +1296,7 @@ class NetSession:
 
     def _ports_changed(self, mapping: dict[int, int]) -> None:
         ports = {str(k): v for k, v in mapping.items()}
-        self.ports_file.write_text(json.dumps(ports))
+        _replace_file(self.ports_file, json.dumps(ports))
         self._write_session_file()
         self.hub.notify({"type": "ports", "ports": ports})
         self._log(f"ports {ports}")

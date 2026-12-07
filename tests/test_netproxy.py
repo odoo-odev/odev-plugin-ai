@@ -425,3 +425,20 @@ def test_an_agent_with_its_own_login_gets_the_placeholder_for_gh_only(runtime_di
         assert "secret" not in json.dumps(env)
     finally:
         session.stop()
+
+
+def test_ports_file_is_not_written_through_a_symlink(runtime_dir: Path, tmp_path: Path) -> None:
+    """The sandbox can write in the shared folder: a link it puts there must not make the host write elsewhere."""
+    victim = tmp_path / "bashrc"
+    victim.write_text("kept\n")
+    session = netproxy.NetSession(profile="", allow=[], deny=[], github_token=None, cwd="/w", on_always=print)
+    try:
+        session.ports_file.symlink_to(victim)
+        session._ports_changed({8000: 8000})
+
+        assert victim.read_text() == "kept\n"
+        assert not session.ports_file.is_symlink()
+        assert json.loads(session.ports_file.read_text()) == {"8000": 8000}
+        assert [p.name for p in session.ports_file.parent.glob(".ports.json.*")] == []
+    finally:
+        session.stop()
