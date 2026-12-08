@@ -136,3 +136,16 @@ def test_leaves_broken_canonical_symlink_untouched(tmp_path: Path) -> None:
     assert canonical.is_symlink()
     assert not claude_md.is_symlink()
     assert claude_md.read_text() == "Keep me\n"
+
+
+def test_links_an_empty_target(tmp_path: Path) -> None:
+    """An empty instruction file holds nothing to keep: it is linked like a missing one."""
+    _setup_agent_dirs(tmp_path)
+    (tmp_path / ".claude/CLAUDE.md").write_text("# My global rules\n")
+    gemini_md = tmp_path / ".gemini/GEMINI.md"
+    gemini_md.write_text("")
+
+    ensure_agents_md(tmp_path)
+
+    assert gemini_md.is_symlink()
+    assert gemini_md.resolve() == (tmp_path / CANONICAL_PATH).resolve()

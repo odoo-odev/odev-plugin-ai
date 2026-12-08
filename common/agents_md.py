@@ -11,8 +11,8 @@ Existing user files are never overwritten or lost:
   and replaced with a symlink.
 - If multiple real files exist with different contents, none of them are modified and a
   warning is logged so the user can merge them safely.
-- When ``~/.agents/AGENTS.md`` already exists, any target holding a different real file or
-  a symlink to somewhere else is left untouched.
+- When ``~/.agents/AGENTS.md`` already exists, any target holding a different, non-empty
+  real file or a symlink to somewhere else is left untouched.
 """
 
 from pathlib import Path
@@ -120,7 +120,8 @@ def ensure_agents_md(home: Path | None = None) -> None:
                 continue
 
             if target.exists():
-                if target.is_file() and target.read_bytes() == canonical_bytes:
+                # An empty file holds nothing to lose (the migration above skips it too).
+                if target.is_file() and target.read_bytes() in (canonical_bytes, b""):
                     _replace_with_symlink(target, canonical)
                 else:
                     logger.warning(
