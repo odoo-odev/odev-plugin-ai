@@ -146,6 +146,14 @@ class BaseAgentHandler:
         """
         return None
 
+    def prepare_login(self, console, config, headless: bool) -> None:
+        """Make sure the login of the agent can be read from inside the sandbox, on the host.
+
+        Run before the sandbox starts, with odev's ``console`` to ask and its ``config`` to
+        remember the answer. Default: nothing to do, the agent keeps its login in a file of
+        a config dir that is mounted in the sandbox.
+        """
+
     def get_command(self, prompt, resume, all_candidate_paths, model, headless, yolo, mcp_server_names=()):  # noqa: PLR0913 - every agent needs the full invocation context
         """Build the command line for the agent."""
         raise NotImplementedError

@@ -53,6 +53,22 @@ class AiSection(Section):
         self.set("offer_github_access", value)
 
     @property
+    def offer_copilot_saved_login(self) -> str:
+        """Whether to offer keeping the Copilot login in `~/.copilot`, where the sandbox finds it.
+
+        'ask' offers it the next time Copilot starts without that choice made, 'never' stops
+        offering it. Set back to 'ask' to be offered again.
+        """
+        return self.get("offer_copilot_saved_login", "ask")
+
+    @offer_copilot_saved_login.setter
+    def offer_copilot_saved_login(self, value: str):
+        if value not in ("ask", "never"):
+            raise ValueError(f"'ai.offer_copilot_saved_login' must be 'ask' or 'never', got {value!r}")
+
+        self.set("offer_copilot_saved_login", value)
+
+    @property
     def auto_update(self) -> str:
         """Whether to update the agent CLI on the host before a sandboxed run ('true'/'false').
 

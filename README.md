@@ -63,6 +63,12 @@ following tools must be installed on your host system:
 Configuration is handled automatically when you first install `odev` or enable the AI plugin. You will be prompted to
 select your preferred LLM provider and enter the corresponding API key.
 
+**GitHub Copilot on Linux**: Copilot keeps its login in the system keyring, which the sandbox cannot reach, so it
+would ask you to log in at every start. The first time Copilot starts, `odev` offers to have it keep the login in
+`~/.copilot` instead (its `storeTokenPlaintext` setting), as Claude does in `~/.claude`. Then log in once with
+`/login` in Copilot. To be asked again after answering no: `odev config ai.offer_copilot_saved_login ask`. macOS needs
+nothing: the sandbox there reaches the Keychain.
+
 ## Commands
 
 The plugin adds standalone commands and enhances three existing `odev` commands with an `--ai` flag. All of them

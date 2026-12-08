@@ -115,6 +115,7 @@ class AgentCLI(OdevFrameworkMixin):
         if env_file.exists():
             agent_files.append(env_file)
 
+        self.handler.prepare_login(self.console, self.config.ai, self.headless)
         agent_cmd = self.handler.get_command(
             prompt=prompt,
             resume=resume,
