@@ -24,6 +24,7 @@ from odev.common.odoobin import OdoobinProcess
 from odev.common.version import OdooVersion
 
 from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
+from odev.plugins.odev_plugin_ai.common.agents_md import ensure_agents_md
 from odev.plugins.odev_plugin_ai.common.handlers.base import which_agent
 from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
 from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report
@@ -195,6 +196,13 @@ class AICommandMixin:
     sandbox = args.Flag(
         aliases=["--sandbox"],
         description="Force the agent to run in a throwaway playground instead of the current directory.",
+        default=False,
+    )
+
+    allow_customer_data = args.Flag(
+        aliases=["--allow-customer-data"],
+        description="Clone the database into the sandbox even if it appears to contain customer data "
+        "(for launchers like Odesk that already confirmed with the user).",
         default=False,
     )
 
@@ -421,6 +429,10 @@ class AICommandMixin:
                 "no demo data detected" if not has_demo else "database is neutralized (indicates a production copy)"
             )
             logger.warning(f"Database '{database_name}' appears to contain customer data ({reason}).")
+
+            # Before --yolo: asking for the data explicitly wins over the default of leaving it out.
+            if getattr(self.args, "allow_customer_data", False):
+                return True
 
             if self.args.yolo:
                 # YOLO: don't clone sensible data, but proceed
@@ -690,6 +702,7 @@ class AICommandMixin:
         agent = self.get_ai_agent()
 
         agent.handler.ensure_skills_discoverable()
+        ensure_agents_md()
         ensure_skills(
             self.odev,
             self.config,

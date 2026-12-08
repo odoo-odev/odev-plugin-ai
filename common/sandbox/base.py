@@ -73,7 +73,9 @@ _GIT_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
 )
 
 _GIT_PROTECTED_ENTRIES: tuple[str, ...] = ("hooks", "config", "config.worktree")
-_GIT_WORKTREE_PROTECTED_ENTRIES: tuple[str, ...] = ("config.worktree", "gitdir")
+# A worktree reads its config and hooks from the directory its ``commondir`` names: rewritten,
+# it would point git on the host at a ``.git`` the agent built, hooks included.
+_GIT_WORKTREE_PROTECTED_ENTRIES: tuple[str, ...] = ("commondir", "config.worktree", "gitdir")
 
 
 def _collect_git_dir_binds(git_dir: Path, guest_git_dir: Path) -> list[tuple[Path, Path, bool]]:

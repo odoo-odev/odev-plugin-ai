@@ -97,9 +97,9 @@ class AgentCLI(OdevFrameworkMixin):
             skills_clone_path(self.odev),
             *(skills_clone_path(self.odev, repo) for repo in extra_skill_repositories(self.odev.config)),
         ]
-        agent_files = [
-            host_home / ".gitconfig",
-        ]
+        # ~/.gitconfig is not one of them: git on the host runs what it names (core.sshCommand,
+        # core.pager, aliases…), so the sandbox reads it only (see the sandbox backends).
+        agent_files: list[Path] = []
 
         agent_dirs.extend(host_home / d for d in self.handler.get_config_dirs())
         agent_files.extend(host_home / f for f in self.handler.get_config_files())
@@ -314,7 +314,7 @@ class AgentCLI(OdevFrameworkMixin):
             agent_cmd.extend(system_prompt_args)
 
             sandbox_path = self._build_sandbox_path(active_venv_path, host_home)
-            env = {**self._build_env(host_home, sandbox_path, database), **mcp_setup.env}
+            env = {**self._build_env(host_home, sandbox_path, database), **self.handler.agent_env, **mcp_setup.env}
             if net:
                 # The token stays with the proxy, on the host: the sandbox gets a placeholder,
                 # unless the handler signs in with its own GitHub account (Copilot).
@@ -686,7 +686,7 @@ class AgentCLI(OdevFrameworkMixin):
             if result.returncode == 0 and (token := result.stdout.strip()) and not self._github_token_malformed(token):
                 return token
 
-        if self.headless or self.config.ai.offer_github_access == "never":
+        if self.headless or self.console.bypass_prompt or self.config.ai.offer_github_access == "never":
             return None
 
         logger.info(
