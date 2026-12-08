@@ -133,6 +133,53 @@ def github_org_from_request(host: str, target: str) -> str | None:
     return None
 
 
+GRAPHQL_BODY_MAX = 1 << 20
+"""Largest GraphQL request read whole to find its organisation: bigger ones go through as they come."""
+
+_GRAPHQL_OWNER_RE = re.compile(r'\b(?:owner|repositoryOwner)\s*:\s*"([A-Za-z0-9][A-Za-z0-9-]*)"')
+_GRAPHQL_OWNER_KEYS = ("owner", "repositoryOwner", "org", "organization")
+
+
+def github_org_from_graphql(body: bytes) -> str | None:
+    """The organisation a GitHub GraphQL request names, in its variables or its query, else None.
+
+    `gh` names the repository by owner and name (``gh pr create -R odoo-odev/odev`` sends
+    ``{"owner": "odoo-odev", ...}``); a mutation naming it only by node id gives nothing here.
+    """
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    variables = data.get("variables")
+    if isinstance(variables, dict):
+        for key in _GRAPHQL_OWNER_KEYS:
+            if isinstance(value := variables.get(key), str) and value:
+                return value.lower()
+    query = data.get("query")
+    if isinstance(query, str) and (match := _GRAPHQL_OWNER_RE.search(query)):
+        return match.group(1).lower()
+    return None
+
+
+def _read_graphql_body(reader: _Reader, fields: dict[str, str]) -> bytes | None:
+    """Read a GraphQL request's body whole when it says its length and is small, else None (nothing read)."""
+    if "chunked" in fields.get("transfer-encoding", "").lower():
+        return None
+    try:
+        length = int(fields.get("content-length", ""))
+    except ValueError:
+        return None
+    if not 0 < length <= GRAPHQL_BODY_MAX:
+        return None
+    while len(reader.buffer) < length:
+        if not reader._fill():
+            raise EOFError
+    body, reader.buffer = reader.buffer[:length], reader.buffer[length:]
+    return body
+
+
 ONCE_SECONDS = 120
 """How long "once" lets a host through: one request opens several connections."""
 
@@ -1240,6 +1287,9 @@ class NetSession:
         self.on_remove_always = on_remove_always
         self.github_token = github_token
         self.github_token_for_org = github_token_for_org
+        # The organisation of the latest GitHub request that named one: a request that names
+        # none (`gh`'s GraphQL mutations, `/user`) most likely follows it.
+        self.last_github_org: str | None = None
         self.audit = audit
         self.interactive = interactive
         self.prompter = prompter
@@ -1627,6 +1677,14 @@ class NetSession:
         upstream.sendall(_join_head(f"{method} {path} {version}", [*kept, ("Connection", "close")]) + rest)
         _splice(client, upstream)
 
+    def _request_org(self, host: str, target: str, body: bytes | None) -> str | None:
+        """The organisation whose token a GitHub request gets: from its path, its GraphQL body, else the last one seen."""
+        org = github_org_from_request(host, target) or (github_org_from_graphql(body) if body else None)
+        if org:
+            self.last_github_org = org
+            return org
+        return self.last_github_org
+
     def _github(self, client: socket.socket, host: str) -> None:
         """Open the client's TLS, swap the placeholder of its request for the org/profile token, send it to GitHub."""
         assert self.ca and (self.github_token or self.github_token_for_org)  # noqa: S101 - only called with both
@@ -1643,7 +1701,15 @@ class NetSession:
             # The body is read here before GitHub sees the request: the client must not wait for it.
             tls.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
         parts = request_line.split(" ", 2)
-        org = github_org_from_request(host, parts[1]) if len(parts) >= 2 else None  # noqa: PLR2004
+        reader = _Reader(tls, rest)
+        body = None
+        if host == "api.github.com" and parts[0] == "POST" and len(parts) >= 2 and parts[1] == "/graphql":  # noqa: PLR2004
+            try:
+                body = _read_graphql_body(reader, fields)
+            except (EOFError, OSError):
+                tls.close()
+                return
+        org = self._request_org(host, parts[1] if len(parts) >= 2 else "", body)  # noqa: PLR2004
         token = (self.github_token_for_org(org) if self.github_token_for_org else None) or self.github_token
         # Kept alive towards GitHub so that it frames its answer (a length or chunks):
         # with Connection: close it may end the body by closing, and not close.
@@ -1661,8 +1727,9 @@ class NetSession:
         # socket must not be used by two threads at once (OpenSSL crashes the process).
         # The client is told Connection: close and opens a new one for its next request.
         try:
-            upstream.sendall(_join_head(request_line, headers))
-            _copy_body(_Reader(tls, rest), fields, upstream, until_eof=False)
+            upstream.sendall(_join_head(request_line, headers) + (body or b""))
+            if body is None:
+                _copy_body(reader, fields, upstream, until_eof=False)
             _relay_response(upstream, tls, head_only=request_line.startswith("HEAD "))
         finally:
             # A clean TLS end (close_notify), or strict clients report a truncated answer.

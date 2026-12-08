@@ -383,6 +383,66 @@ def test_only_the_placeholder_is_swapped_for_the_token(host: str, sent: str | No
     assert netproxy._github_request_authorization(host, sent, "secret") == expected
 
 
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        # gh pr create -R odoo-odev/odev: the repository by owner and name, in the variables.
+        (
+            b'{"query":"query RepositoryInfo($owner: String!, $name: String!) {...}",'
+            b'"variables":{"owner":"Odoo-Odev","name":"odev"}}',
+            "odoo-odev",
+        ),
+        (b'{"query":"{ repository(owner: \\"odoo-ps\\", name: \\"x\\") { id } }"}', "odoo-ps"),
+        # A mutation naming the repository by its node id, a viewer query, or no JSON: nothing.
+        (b'{"query":"mutation CreatePR {...}","variables":{"input":{"repositoryId":"R_kgDO"}}}', None),
+        (b'{"query":"{ viewer { login } }"}', None),
+        (b"not json", None),
+        (b"[1]", None),
+    ],
+)
+def test_github_org_from_graphql(body: bytes, expected: str | None) -> None:
+    assert netproxy.github_org_from_graphql(body) == expected
+
+
+def test_a_request_without_an_org_gets_the_last_one_seen(runtime_dir: Path) -> None:
+    """Gh pr create asks the repository by owner, then creates the pull request by node id only."""
+    session = _github_session()
+    try:
+        assert session._request_org("api.github.com", "/user", None) is None
+        owner = b'{"variables":{"owner":"odoo-odev","name":"odev"}}'
+        assert session._request_org("api.github.com", "/graphql", owner) == "odoo-odev"
+        assert session._request_org("api.github.com", "/graphql", b'{"variables":{"input":{}}}') == "odoo-odev"
+        assert session._request_org("api.github.com", "/repos/odoo-ps/x/pulls", None) == "odoo-ps"
+        assert session._request_org("api.github.com", "/user", None) == "odoo-ps"
+    finally:
+        session.stop()
+
+
+class _FakeSock:
+    def __init__(self, chunks: list[bytes]):
+        self.chunks = chunks
+
+    def recv(self, _size: int) -> bytes:
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+def test_graphql_body_is_read_whole_and_the_rest_kept() -> None:
+    reader = netproxy._Reader(_FakeSock([b"cdef", b"gh"]), b"ab")
+    assert netproxy._read_graphql_body(reader, {"content-length": "6"}) == b"abcdef"
+    assert reader.buffer == b""
+    assert reader.sock.chunks == [b"gh"]
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [{"transfer-encoding": "chunked"}, {}, {"content-length": "0"}, {"content-length": str(2 << 20)}],
+)
+def test_graphql_body_not_read_when_unframed_or_too_big(fields: dict[str, str]) -> None:
+    reader = netproxy._Reader(_FakeSock([b"x"]), b"ab")
+    assert netproxy._read_graphql_body(reader, fields) is None
+    assert reader.buffer == b"ab"
+
+
 def test_placeholder_without_a_token_for_the_org_goes_anonymous() -> None:
     assert netproxy._github_request_authorization("api.github.com", "token odev-proxied", None) is None
 

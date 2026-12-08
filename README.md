@@ -206,8 +206,9 @@ it for the real token on requests to `github.com` and `api.github.com`. Only the
 without it stays anonymous, and one carrying a token of its own keeps it (Copilot signs in with its own account, and
 gets the placeholder through a `gh` config of the session rather than `GH_TOKEN`; `~/.config/gh` is not mounted in
 its sandbox). The token is chosen by the organisation of the
-repository the request targets (`api:<org>`), then by the organisation of the working folder, the profile (`api:<profile>`)
-and finally the default one (`api`). Create it as a fine-grained personal access token
+repository the request targets (`api:<org>`, from its path or, for GraphQL, from the owner it names), else of the latest
+request that named one (`gh pr create` names the repository, then creates the pull request by its id only), then by the
+organisation of the working folder, the profile (`api:<profile>`) and finally the default one (`api`). Create it as a fine-grained personal access token
 (<https://github.com/settings/personal-access-tokens/new>) with the organisation as resource owner, a short
 expiration, only the repositories the agent works on, and only these permissions: Contents (read-only), Pull requests
 (read and write), Actions (read-only) and Commit statuses (read-only). Avoid classic tokens: they reach every
