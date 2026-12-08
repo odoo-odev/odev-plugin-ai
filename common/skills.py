@@ -338,15 +338,20 @@ def extra_skill_repositories(config) -> list[str]:
     return repos
 
 
-def _refresh_repository(odev, repo: str, pull: bool):
+def _refresh_repository(odev, repo: str, pull: bool, branch: str | None = None, refresh: bool = True):
     """Clone a skills repository, or pull it when `pull` is set and the clone already exists.
 
     Whether a pull is due is decided once by the caller and shared across repositories, so every
-    skill clone is refreshed together on the same daily schedule.
+    skill clone is refreshed together on the same daily schedule. A `branch` that is not the one
+    checked out is switched to right away, whatever the schedule says.
 
-    :param pull: Whether a clone already there is pulled. :func:`ensure_skills` never sets it for a
-        headless run: its output is read by a program, which must get the agent's answer only,
-        without waiting for git or reading its logs. The next interactive run does the refresh.
+    :param pull: Whether a clone already there is pulled.
+    :param branch: Branch to install skills from, the default branch of the repository if `None`.
+        An unknown branch is reported and the clone stays on the one it is on.
+    :param refresh: Whether git may run at all on a clone already there, to pull it or switch its
+        branch. A headless run passes `False`: its output is read by a program, which must get the
+        agent's answer only, without waiting for git or reading its logs. The next interactive run
+        does the refresh.
     :return: A :class:`GitConnector` to the local clone.
     """
     from odev.common.connectors.git import GitConnector  # noqa: PLC0415
@@ -354,9 +359,21 @@ def _refresh_repository(odev, repo: str, pull: bool):
     git = GitConnector(repo, skills_clone_path(odev, repo))
 
     if not git.exists:
-        git.clone()
-    elif pull:
+        git.clone(revision=branch)
+        return git
+
+    target = branch or getattr(git, "default_branch", None)
+    switch = refresh and target is not None and git.branch != target
+
+    if (pull and refresh) or switch:
         git.fetch(detached=False)
+
+        if switch:
+            try:
+                git.checkout(target)
+            except Exception as e:  # noqa: BLE001 - a wrong branch must not leave the agent without skills
+                logger.warning(f"Could not switch {repo!r} to branch {target!r}, staying on {git.branch!r}: {e}")
+
         git.pull(force=True)
 
     return git
@@ -400,7 +417,7 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None,
         disabled = set(config.skills.disabled)
         wanted = set(required)
 
-        git = _refresh_repository(odev, SKILLS_REPO, pull)
+        git = _refresh_repository(odev, SKILLS_REPO, pull, config.skills.branch or None, refresh=refresh)
 
         skills = {name: path for name, path in _skills_in(git.path / "skills", disabled).items() if name in wanted}
 
