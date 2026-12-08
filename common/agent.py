@@ -398,6 +398,16 @@ class AgentCLI(OdevFrameworkMixin):
             "to protect the host: `git commit` and `git checkout` work normally, and to run linters "
             "without installing hooks use `pre-commit run` directly."
         )
+        lost = (
+            ": they are deleted when this session ends, uncommitted work with them"
+            if self.sandbox.home_is_temporary
+            else ""
+        )
+        lines.append(
+            f"Create git worktrees under `<repo>/.claude/worktrees/`, never in /tmp or your home{lost}. "
+            "Never run `git worktree prune` or `git worktree remove`: the sandbox does not see every "
+            "worktree of the machine."
+        )
 
         lines.append(self._tools_note())
 

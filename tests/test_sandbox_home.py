@@ -145,6 +145,13 @@ def test_note_names_the_database() -> None:
     assert "database named 'odoo20'" in _note("/home/user/odev/playground", BINDS, temporary=True, database="odoo20")
 
 
+def test_note_keeps_worktrees_in_the_repository_and_forbids_pruning() -> None:
+    note = _note("/home/user/odev/playground", BINDS, temporary=True)
+    assert "git worktrees under `<repo>/.claude/worktrees/`" in note
+    assert "uncommitted work" in note
+    assert "Never run `git worktree prune` or `git worktree remove`" in note
+
+
 # --- rescue of the temporary home ------------------------------------------------
 
 
