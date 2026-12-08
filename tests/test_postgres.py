@@ -1,8 +1,10 @@
 """Orphan reaping in `common/postgres.py` must spare the dirs of a session that is still running."""
 
 import os
+import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -125,3 +127,90 @@ def test_keep_database_refuses_an_exotic_name(host_socket: Path):
     host = _Host(set())
     assert host.keep_database("demo", "x'; DROP DATABASE demo; --", host_socket) is False
     assert host.created == []
+
+
+def test_copy_database_parallel_uses_directory_format_and_jobs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sandbox = object.__new__(PostgresSandbox)
+    monkeypatch.setattr(sandbox, "_get_pg_bin", lambda name: name)
+    monkeypatch.setattr(sandbox, "_parallel_jobs", lambda: 4)
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(returncode=0, stderr=b"")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert sandbox._copy_database_parallel("demo", tmp_path / "host", tmp_path / "ephemeral", "alice") is True
+    dump_cmd, restore_cmd = calls
+    assert dump_cmd[:10] == ["pg_dump", "-h", str(tmp_path / "host"), "-d", "demo", "-Fd", "-Z", "0", "-j", "4"]
+    assert restore_cmd[:11] == [
+        "pg_restore",
+        "-h",
+        str(tmp_path / "ephemeral"),
+        "-p",
+        "5432",
+        "-U",
+        "alice",
+        "-d",
+        "demo",
+        "-j",
+        "4",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ((1, 0, b""), False),
+        ((0, 1, b"pg_restore: error: connection failed"), False),
+        ((0, 1, b"pg_restore: warning: errors ignored on restore: 1\n"), True),
+    ],
+)
+def test_copy_database_parallel_error_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[int, int, bytes],
+    expected: bool,
+):
+    dump_rc, restore_rc, restore_err = case
+    sandbox = object.__new__(PostgresSandbox)
+    monkeypatch.setattr(sandbox, "_get_pg_bin", lambda name: name)
+    monkeypatch.setattr(sandbox, "_parallel_jobs", lambda: 2)
+    results = iter(
+        [
+            SimpleNamespace(returncode=dump_rc, stderr=b"dump failed" if dump_rc else b""),
+            SimpleNamespace(returncode=restore_rc, stderr=restore_err),
+        ]
+    )
+    monkeypatch.setattr(subprocess, "run", lambda _cmd, **_kwargs: next(results))
+
+    assert sandbox._copy_database_parallel("demo", tmp_path / "host", tmp_path / "ephemeral", "alice") is expected
+
+
+def test_init_data_dir_caches_and_reuses_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    cache_home = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    sandbox = object.__new__(PostgresSandbox)
+    monkeypatch.setattr(sandbox, "_pg_major_version", lambda: "18")
+
+    initdb_calls: list[Path] = []
+
+    def fake_initdb(target: Path) -> None:
+        initdb_calls.append(target)
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "PG_VERSION").write_text("18\n")
+
+    monkeypatch.setattr(sandbox, "_run_initdb", fake_initdb)
+
+    first = tmp_path / "data1"
+    second = tmp_path / "data2"
+    first.mkdir()
+    second.mkdir()
+
+    sandbox._init_data_dir(first)
+    sandbox._init_data_dir(second)
+
+    assert len(initdb_calls) == 1
+    assert (first / "PG_VERSION").read_text() == "18\n"
+    assert (second / "PG_VERSION").read_text() == "18\n"

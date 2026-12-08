@@ -5,6 +5,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -46,6 +47,23 @@ _DB_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}")
 # The host database a kept one is restored into before it takes its name, so a failed restore never
 # touches the database it replaces.
 _KEEP_STAGING_PREFIX = "odev-ai-keep-"
+
+# Ephemeral cluster tuning: crash safety is irrelevant for a throwaway cluster, so skip
+# fsync/WAL overhead and give parallel restores room to build indexes quickly.
+_EPHEMERAL_PG_OPTIONS = (
+    "fsync=off",
+    "full_page_writes=off",
+    "synchronous_commit=off",
+    "wal_level=minimal",
+    "max_wal_senders=0",
+    "autovacuum=off",
+    "maintenance_work_mem=128MB",
+    "shared_buffers=256MB",
+    "max_wal_size=4GB",
+)
+
+# Cap parallel pg_dump / pg_restore workers so we saturate CPU/IO without exhausting max_connections.
+_MAX_CLONE_JOBS = 8
 
 
 class PostgresSandbox(OdevFrameworkMixin):
@@ -437,6 +455,11 @@ class PostgresSandbox(OdevFrameworkMixin):
         )
         return result.stdout.strip() == b"1"
 
+    @staticmethod
+    def _parallel_jobs() -> int:
+        """Number of parallel workers for `pg_dump` / `pg_restore`."""
+        return max(1, min(os.cpu_count() or 1, _MAX_CLONE_JOBS))
+
     def _clone_host_database(self, database: str, host_socket_dir: Path, ephemeral_socket_dir: Path) -> bool:
         """Clone a host database into the ephemeral cluster.
 
@@ -459,32 +482,69 @@ class PostgresSandbox(OdevFrameworkMixin):
         self._create_database(ephemeral_socket_dir, user, database)
         # Before the restore: the dump's own CREATE EXTENSION would be refused to the agent's role.
         self._enable_vector(ephemeral_socket_dir, database)
-        try:
-            p1 = subprocess.Popen(  # noqa: S603 - argv of PostgreSQL binaries, no shell
-                [
-                    self._get_pg_bin("pg_dump"),
-                    "-h",
-                    str(host_socket_dir),
-                    "-d",
-                    database,
-                    "--no-owner",
-                    "--no-privileges",
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            p2 = subprocess.Popen(  # noqa: S603 - argv of PostgreSQL binaries, no shell
-                [self._get_pg_bin("psql"), "-h", str(ephemeral_socket_dir), "-p", "5432", "-U", user, "-d", database],
-                stdin=p1.stdout,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-            )
-            p1.stdout.close()
-            _, stderr = p2.communicate()
+        return self._copy_database_parallel(database, host_socket_dir, ephemeral_socket_dir, user)
 
-            if p2.returncode != 0:
-                logger.warning(f"Failed to restore {database!r} into ephemeral cluster: {stderr.decode().strip()}")
-                return False
+    def _copy_database_parallel(
+        self, database: str, host_socket_dir: Path, ephemeral_socket_dir: Path, user: str
+    ) -> bool:
+        """Dump `database` from the host and restore it into the ephemeral cluster in parallel."""
+        jobs = str(self._parallel_jobs())
+        try:
+            with tempfile.TemporaryDirectory(prefix=_ORPHAN_DIR_PREFIX) as dump_root:
+                dump_dir = Path(dump_root) / "dump"
+                dump = subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
+                    [
+                        self._get_pg_bin("pg_dump"),
+                        "-h",
+                        str(host_socket_dir),
+                        "-d",
+                        database,
+                        "-Fd",
+                        "-Z",
+                        "0",
+                        "-j",
+                        jobs,
+                        "--no-owner",
+                        "--no-privileges",
+                        "-f",
+                        str(dump_dir),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                if dump.returncode != 0:
+                    logger.warning(f"Failed to dump {database!r} from host: {dump.stderr.decode().strip()}")
+                    return False
+
+                restore = subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
+                    [
+                        self._get_pg_bin("pg_restore"),
+                        "-h",
+                        str(ephemeral_socket_dir),
+                        "-p",
+                        "5432",
+                        "-U",
+                        user,
+                        "-d",
+                        database,
+                        "-j",
+                        jobs,
+                        "--no-owner",
+                        "--no-privileges",
+                        str(dump_dir),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                if restore.returncode != 0:
+                    stderr = restore.stderr.decode().strip()
+                    # pg_restore exits 1 even when only benign non-fatal errors occurred
+                    # (e.g. COMMENT ON EXTENSION owned by superuser). Only fail when it
+                    # aborted before completing the restore.
+                    if "errors ignored on restore:" not in stderr:
+                        logger.warning(f"Failed to restore {database!r} into ephemeral cluster: {stderr}")
+                        return False
+                    logger.debug(f"Non-fatal warnings while restoring {database!r}: {stderr}")
 
         except Exception as e:  # noqa: BLE001 - a failed clone leaves the agent an empty database to initialize
             logger.debug(f"Failed to clone host database {database!r}: {e}")
@@ -519,15 +579,20 @@ class PostgresSandbox(OdevFrameworkMixin):
         else:
             return True
 
-    def _create_app_role(self, socket_dir: Path, user: str) -> bool:
-        """Create the host user's login role, deliberately without superuser.
+    def _bootstrap_cluster(self, socket_dir: Path, user: str) -> bool:
+        """Create the host user's non-superuser login role and default databases in one psql call.
 
-        Odoo connects to the cluster as this role and refuses to run if it is a
+        Odoo connects to the cluster as `user` and refuses to run if it is a
         superuser, so the role is NOSUPERUSER; CREATEDB lets the agent still create
         more databases through it. The bootstrap role stays the cluster's only
         superuser, used solely for administration — its name (`odev`) is chosen so
         it never collides with the host user, hence no special case here.
         """
+        sql = (
+            f'CREATE ROLE "{user}" WITH LOGIN CREATEDB;\n'
+            f'CREATE DATABASE "{user}" OWNER "{user}" ENCODING \'UTF8\' TEMPLATE template0;\n'
+            f'CREATE DATABASE "odev" OWNER "{user}" ENCODING \'UTF8\' TEMPLATE template0;\n'
+        )
         try:
             subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
                 [
@@ -540,14 +605,15 @@ class PostgresSandbox(OdevFrameworkMixin):
                     _BOOTSTRAP_SUPERUSER,
                     "-d",
                     "postgres",
-                    "-c",
-                    f'CREATE ROLE "{user}" WITH LOGIN CREATEDB;',
+                    "-v",
+                    "ON_ERROR_STOP=1",
                 ],
+                input=sql.encode(),
                 check=True,
                 capture_output=True,
             )
         except Exception as e:  # noqa: BLE001 - reported, the caller carries on without it
-            logger.warning(f"Could not create login role {user!r}: {e}")
+            logger.warning(f"Could not bootstrap ephemeral cluster for {user!r}: {e}")
             return False
         else:
             return True
@@ -587,6 +653,88 @@ class PostgresSandbox(OdevFrameworkMixin):
         else:
             return True
 
+    def _run_initdb(self, target_dir: Path) -> None:
+        """Run `initdb` into `target_dir` with the ephemeral cluster's bootstrap settings."""
+        subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
+            [
+                self._get_pg_bin("initdb"),
+                "-D",
+                str(target_dir),
+                "--nosync",
+                "-U",
+                _BOOTSTRAP_SUPERUSER,
+                "--auth=trust",
+                "--encoding=UTF8",
+                "--locale=C",
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+    def _pg_major_version(self) -> str | None:
+        """Return the major version of the resolved `initdb` binary, or None if unreadable."""
+        try:
+            out = subprocess.check_output(  # noqa: S603 - local initdb binary, no shell
+                [self._get_pg_bin("initdb"), "--version"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        match = re.search(r"\(PostgreSQL\)\s+(\d+)", out)
+        return match.group(1) if match else None
+
+    def _get_or_create_template(self) -> Path | None:
+        """Return a cached empty `initdb` directory for the current PG major version."""
+        major = self._pg_major_version()
+        if major is None:
+            return None
+        cache_root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "odev-ai"
+        template = cache_root / f"pg-template-{major}"
+        if (template / "PG_VERSION").is_file():
+            return template
+
+        tmp = cache_root / f".pg-template-{major}.{os.getpid()}.tmp"
+        try:
+            cache_root.mkdir(parents=True, exist_ok=True)
+            shutil.rmtree(tmp, ignore_errors=True)
+            self._run_initdb(tmp)
+            try:
+                tmp.rename(template)
+            except OSError:
+                # Another concurrent session won the race and created the template first.
+                shutil.rmtree(tmp, ignore_errors=True)
+        except Exception as e:  # noqa: BLE001 - fall back to direct initdb
+            logger.debug(f"Could not populate PG template cache at {template}: {e}")
+            shutil.rmtree(tmp, ignore_errors=True)
+            return None
+        return template if (template / "PG_VERSION").is_file() else None
+
+    @staticmethod
+    def _copy_template(template: Path, data_dir: Path) -> bool:
+        """Copy a cached `initdb` template into `data_dir`, using CoW reflinks when available."""
+        cp_cmd = (
+            ["cp", "-c", "-R", f"{template}/.", str(data_dir)]
+            if sys.platform == "darwin"
+            else ["cp", "--reflink=auto", "-a", f"{template}/.", str(data_dir)]
+        )
+        try:
+            res = subprocess.run(cp_cmd, capture_output=True, check=False)  # noqa: S603 - fixed local cp args
+            if res.returncode != 0:
+                shutil.copytree(template, data_dir, dirs_exist_ok=True)
+            data_dir.chmod(0o700)
+        except OSError as e:
+            logger.debug(f"Could not copy PG template {template} into {data_dir}: {e}")
+            return False
+        return True
+
+    def _init_data_dir(self, data_dir: Path) -> None:
+        """Populate `data_dir` from the cached `initdb` template, falling back to `initdb`."""
+        template = self._get_or_create_template()
+        if template is not None and self._copy_template(template, data_dir):
+            return
+        self._run_initdb(data_dir)
+
     def _start_ephemeral_postgres(self, socket_dir: Path, data_dir: Path) -> subprocess.Popen | None:
         """Initialize and start an ephemeral PostgreSQL cluster."""
         try:
@@ -597,43 +745,29 @@ class PostgresSandbox(OdevFrameworkMixin):
             # run as a superuser, so it must connect as that non-privileged role, not
             # as the bootstrap one.
             user = Path.home().name
-            subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
-                [
-                    self._get_pg_bin("initdb"),
-                    "-D",
-                    str(data_dir),
-                    "--nosync",
-                    "-U",
-                    _BOOTSTRAP_SUPERUSER,
-                    "--auth=trust",
-                    "--encoding=UTF8",
-                    "--locale=C",
-                ],
-                check=True,
-                capture_output=True,
-            )
+            self._init_data_dir(data_dir)
 
             # Start postgres listening ONLY on unix socket in socket_dir.
             # `start_new_session=True` makes the postgres backend its own
             # process group leader so we can kill the whole tree on cleanup
             # via os.killpg() (postgres forks worker backends that survive a
             # plain SIGTERM to the leader otherwise).
+            pg_cmd = [
+                self._get_pg_bin("postgres"),
+                "-D",
+                str(data_dir),
+                "-k",
+                str(socket_dir),
+                "-h",
+                "",
+                "-p",
+                "5432",
+            ]
+            for opt in _EPHEMERAL_PG_OPTIONS:
+                pg_cmd.extend(["-c", opt])
+
             process = subprocess.Popen(  # noqa: S603 - argv of PostgreSQL binaries, no shell
-                [
-                    self._get_pg_bin("postgres"),
-                    "-D",
-                    str(data_dir),
-                    "-k",
-                    str(socket_dir),
-                    "-h",
-                    "",
-                    "-p",
-                    "5432",
-                    "-c",
-                    "fsync=off",
-                    "-c",
-                    "full_page_writes=off",
-                ],
+                pg_cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
@@ -641,9 +775,9 @@ class PostgresSandbox(OdevFrameworkMixin):
 
             # Wait for socket to be ready
             socket_path = socket_dir / ".s.PGSQL.5432"
-            retries = 20
+            retries = 80
             while not socket_path.exists() and retries > 0:
-                time.sleep(0.2)
+                time.sleep(0.05)
                 retries -= 1
                 if process.poll() is not None:
                     logger.error("Ephemeral PostgreSQL failed to start")
@@ -655,12 +789,9 @@ class PostgresSandbox(OdevFrameworkMixin):
                 return None
 
             # Give the host user a NOSUPERUSER / CREATEDB login role so Odoo, which
-            # connects as it, is not a superuser. Then create the databases owned by
-            # it (psql without -U then connects as this role).
-            self._create_app_role(socket_dir, user)
+            # connects as it, is not a superuser, and create its default databases.
+            self._bootstrap_cluster(socket_dir, user)
             self._enable_vector(socket_dir, "template1")
-            self._create_database(socket_dir, user, user)
-            self._create_database(socket_dir, user, "odev")
 
         except Exception as e:  # noqa: BLE001 - the agent then runs without an ephemeral cluster
             logger.error(f"Failed to start ephemeral PostgreSQL: {e}")
