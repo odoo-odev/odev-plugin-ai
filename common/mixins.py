@@ -25,7 +25,7 @@ from odev.common.version import OdooVersion
 
 from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
 from odev.plugins.odev_plugin_ai.common.agents_md import ensure_agents_md
-from odev.plugins.odev_plugin_ai.common.handlers.base import which_agent
+from odev.plugins.odev_plugin_ai.common.handlers.base import find_agent
 from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
 from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report
 from odev.plugins.odev_plugin_ai.common.skills import ensure_skills
@@ -269,13 +269,13 @@ class AICommandMixin:
 
     def _ensure_cli_installed(self, final_cli: str) -> None:
         """Hard-fail with a helpful message if the chosen CLI isn't on PATH."""
-        if which_agent(final_cli):
+        if find_agent(final_cli):
             return
         install_hints = {
             "claude": "  npm install -g @anthropic-ai/claude-code",
             "agy": "  curl -fsSL https://antigravity.google/cli/install.sh | bash",
             "copilot": "  gh extension install github/gh-copilot",
-            "opencode-cli": "  npm install -g opencode-cli",
+            "opencode-cli": "  curl -fsSL https://opencode.ai/install | bash",
         }
         hint = install_hints.get(final_cli, "")
         console.print(
@@ -291,7 +291,7 @@ class AICommandMixin:
         favorite_cli = self.config.ai.favorite_cli
 
         if not favorite_cli:
-            available = [c for c in all_clis if which_agent(c)]
+            available = [c for c in all_clis if find_agent(c)]
             if not available:
                 logger.warning("No AI CLI tools found in PATH.")
                 favorite_cli = "claude"
