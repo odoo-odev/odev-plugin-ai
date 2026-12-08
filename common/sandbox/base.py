@@ -11,9 +11,12 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
+import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -117,6 +120,96 @@ def _collect_git_dir_binds(git_dir: Path, guest_git_dir: Path) -> list[tuple[Pat
     return result
 
 
+def _walk_git_entries(root: Path) -> list[Path]:
+    """Return the ``.git`` directories and files under ``root``, a folder's own before its subfolders'.
+
+    Symlinks are left out, and neither ``.git`` nor ``_GIT_SCAN_SKIP_DIRS`` is descended into.
+    """
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        git_path = Path(dirpath) / ".git"
+        if (".git" in dirnames or ".git" in filenames) and not git_path.is_symlink():
+            found.append(git_path)
+        dirnames[:] = sorted(d for d in dirnames if d != ".git" and d not in _GIT_SCAN_SKIP_DIRS)
+    return found
+
+
+_GIT_SCAN_MAX_AGE: float = 30.0
+"""Seconds after which a scan started ahead of time is redone rather than trusted.
+
+Walking the writable folders takes seconds (``~/odev/worktrees`` alone holds about a hundred
+thousand folders), so it starts as soon as they are known and runs while the secret scan, the
+questions and PostgreSQL take their own time. A repository created between that start and the
+launch of the agent would go unprotected: the age bounds that window when a question was left
+waiting.
+"""
+
+_git_scans: dict[Path, tuple[float, Future[list[Path]]]] = {}
+"""The scans started by :func:`prefetch_git_entries`, by root, with when they started."""
+
+
+def prefetch_git_entries(roots: Iterable[str | Path]) -> None:
+    """Start looking for the ``.git`` entries of ``roots`` in the background, one root after another.
+
+    :func:`collect_git_protection_binds` uses the result when it reaches one of these roots; any
+    root it was not started for is walked there and then, as before.
+    """
+    pending: list[tuple[Path, Future[list[Path]]]] = []
+    for root in roots:
+        path = Path(root).resolve()
+        if path in _git_scans or not path.is_dir():
+            continue
+        future: Future[list[Path]] = Future()
+        _git_scans[path] = (time.monotonic(), future)
+        pending.append((path, future))
+
+    def scan() -> None:
+        for path, future in pending:
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(_walk_git_entries(path))
+                except Exception as error:  # noqa: BLE001 - handed to the caller, who walks again
+                    future.set_exception(error)
+
+    if pending:
+        # A daemon: a run that stops at a question must not wait for the walk to end before exiting.
+        threading.Thread(target=scan, name="odev-ai-git-scan", daemon=True).start()
+
+
+def forget_git_entries(paths: Iterable[str | Path]) -> None:
+    """Drop the scans started ahead of time that cover ``paths``, which changed since.
+
+    For a repository odev cloned or replaced after the scan started, such as a skills repository.
+    """
+    changed = [Path(p).resolve() for p in paths]
+    for root in list(_git_scans):
+        if any(p == root or p.is_relative_to(root) or root.is_relative_to(p) for p in changed):
+            _git_scans.pop(root)[1].cancel()
+
+
+def _git_entries(root: Path) -> list[Path]:
+    """The ``.git`` entries of ``root``: from the scan started ahead of time when still fresh, else walked now."""
+    started, future = _git_scans.pop(root, (None, None))
+    if future is not None and started is not None and time.monotonic() - started <= _GIT_SCAN_MAX_AGE:
+        try:
+            return future.result()
+        except (Exception, CancelledError) as error:  # noqa: BLE001 - walked again below
+            logger.debug(f"The search for repositories under {root} started ahead of time failed: {error}")
+    return _walk_git_entries(root)
+
+
+def writable_infrastructure(odev) -> list[Path]:
+    """Return the odev folders every sandbox mounts read-write, besides the folders of the run.
+
+    odev needs write access there for its git operations and worktree management.
+    """
+    return [
+        odev.home_path / "worktrees",
+        odev.home_path / "virtualenvs",
+        *(repository.path for repository in odoo_repositories(enterprise=True)),
+    ]
+
+
 def collect_git_protection_binds(
     binds: list[tuple[Path, Path, bool, bool]],
 ) -> list[tuple[Path, Path, bool]]:
@@ -143,22 +236,13 @@ def collect_git_protection_binds(
     for src, dst, ro, _primary in binds:
         if ro or not src.is_dir() or src.is_symlink():
             continue
-        for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
-            current = Path(dirpath)
-            if ".git" in dirnames:
-                dirnames.remove(".git")
-                git_dir = current / ".git"
-                if not git_dir.is_symlink():
-                    guest_git_dir = dst / git_dir.relative_to(src)
-                    for item in _collect_git_dir_binds(git_dir, guest_git_dir):
-                        add(item)
-            elif ".git" in filenames:
-                git_file = current / ".git"
-                if not git_file.is_symlink():
-                    guest_git_file = dst / git_file.relative_to(src)
-                    add((git_file, guest_git_file, True))
-
-            dirnames[:] = sorted(d for d in dirnames if d not in _GIT_SCAN_SKIP_DIRS)
+        for git_path in _git_entries(src):
+            guest = dst / git_path.relative_to(src)
+            if git_path.is_dir():
+                for item in _collect_git_dir_binds(git_path, guest):
+                    add(item)
+            else:
+                add((git_path, guest, True))
 
     return result
 
@@ -581,12 +665,9 @@ class Sandbox(OdevFrameworkMixin, ABC):
                     bind(self.odev.plugins_path),
                     # Resolve plugin symlink targets so Python can import them inside the sandbox.
                     *[bind(p) for p in self.odev.plugins_path.iterdir() if p.is_symlink()],
-                    # RW access is required for odev to perform git operations/worktree management
-                    bind(self.odev.home_path / "worktrees", ro=False),
-                    bind(self.odev.home_path / "virtualenvs", ro=False),
+                    *[bind(p, ro=False) for p in writable_infrastructure(self.odev)],
                     bind(self.odev.home_path / "browsers"),
                     bind(sys.prefix),
-                    *[bind(r.path, ro=False) for r in odoo_repositories(enterprise=True)],
                 ],
             )
         )
