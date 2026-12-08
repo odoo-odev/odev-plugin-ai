@@ -1,5 +1,6 @@
 """Launch an AI CLI agent sandboxed with bwrap."""
 
+import os
 import re
 
 from odev.common import args
@@ -13,6 +14,7 @@ from odev.plugins.odev_plugin_ai.common.paste import (
     read_clipboard_source_url,
     read_pasted_prompt,
     source_note,
+    task_id_of_url,
 )
 
 
@@ -73,6 +75,27 @@ class AICommand(DatabaseCommand, AICommandMixin):
 
             return DummyDatabase()
 
+    def _wait_for_copy(self) -> None:
+        """Make sure what is on the clipboard is what the developer means to send.
+
+        The clipboard is read once, right after this, so the copy has to be there first.
+        A copy made in Odoo's editor (a task) may be the one just made, or one left from
+        earlier: it is named, with its task id, and Enter sends it. Started from Odesk
+        (ODESK_PASTE), the task was copied for this run: it is read without asking. Anything
+        else waits for the developer to copy the description, come back and press Enter.
+        """
+        if clipboard_is_odoo_copy():
+            url = read_clipboard_source_url()
+            task_id = task_id_of_url(url)
+            found = f"task {task_id}" if task_id else "an Odoo description"
+            source = f" ({url})" if url else ""
+            if os.environ.get("ODESK_PASTE"):
+                logger.info(f"Read {found} from the clipboard{source}.")
+                return
+            if self.console.confirm(f"Found {found} on the clipboard{source}. Send it?", default=True):
+                return
+        self.console.input("Copy what you want to send, then press Enter to read it from the clipboard...")
+
     def run(self) -> None:
         # If database was provided but doesn't exist, we assume it's the start of the prompt
         # This allows 'odev ai "some prompt"' to work even though argparse puts "some prompt" in 'database'
@@ -100,14 +123,7 @@ class AICommand(DatabaseCommand, AICommandMixin):
         # Appended after the typed prompt, which reads as instructions on top of the
         # pasted content: a developer pastes a task description and types how to treat it.
         if self.args.paste:
-            # Wait for the copy before reading: the clipboard is read once, now, so
-            # whatever is on it has to be there first. Pressing Enter is the signal that
-            # it is - the developer copies the description, comes back and hits Enter.
-            # A copy made in Odoo's editor (a task) is the one this is for, already there:
-            # it is read at once, which also spares Odesk's users a keypress in a terminal.
-            odoo_copy = clipboard_is_odoo_copy()
-            if not odoo_copy:
-                self.console.input("Copy what you want to send, then press Enter to read it from the clipboard...")
+            self._wait_for_copy()
             try:
                 pasted = read_pasted_prompt()
             except PasteError as error:
@@ -116,9 +132,6 @@ class AICommand(DatabaseCommand, AICommandMixin):
             # The page it was copied on: kept for a command that takes more from it (the
             # Ps-Tools task an analysis is delivered to), and told to the agent below.
             self.pasted_source_url = read_clipboard_source_url()
-            if odoo_copy:
-                source = f" ({self.pasted_source_url})" if self.pasted_source_url else ""
-                logger.info(f"Read the Odoo description you copied{source}.")
 
         prompt = " ".join(prompt_parts)
 
