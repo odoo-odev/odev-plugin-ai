@@ -17,7 +17,7 @@ from .mcp import McpSetup, load_folder_servers
 from .netproxy import NetSession, detect_github_org
 from .postgres import PostgresSandbox
 from .sandbox import ExecutionSpec, get_sandbox
-from .skills import skills_clone_path
+from .skills import extra_skill_repositories, skills_clone_path
 
 
 logger = logging.getLogger(__name__)
@@ -92,8 +92,10 @@ class AgentCLI(OdevFrameworkMixin):
             host_home / ".claude",
             host_home / ".agents",
             host_home / ".antigravity",
-            # Skills are symlinked into the agents' config dirs from this clone
+            # Skills are symlinked into the agents' config dirs from these clones: mount the
+            # built-in repository and every extra one configured, or their links break inside.
             skills_clone_path(self.odev),
+            *(skills_clone_path(self.odev, repo) for repo in extra_skill_repositories(self.odev.config)),
         ]
         agent_files = [
             host_home / ".gitconfig",
