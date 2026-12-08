@@ -100,6 +100,10 @@ class BaseAgentHandler:
     #: a prompt, and every resumed one. Otherwise it is prefixed to the prompt.
     system_prompt_flag: str | None = None
 
+    #: The global instructions file of this agent, relative to the home. When it is the shared
+    #: ``AGENTS.md``, the agent learns about the sandbox from the ``SANDBOX.md`` it imports.
+    instructions_file: str | None = None
+
     def __init__(self, cli, host_home, odev):
         self.cli = cli
         self.host_home = host_home

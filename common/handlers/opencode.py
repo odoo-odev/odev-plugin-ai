@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 class OpenCodeHandler(ClaudeHandler):
     resolves_latest_natively = True
     """``--continue`` resumes opencode's last session: its sessions are not where Claude keeps its own."""
+    instructions_file = ".config/opencode/AGENTS.md"
 
     def get_config_dirs(self):
         # ~/.config/opencode holds the global skills directory of OpenCode

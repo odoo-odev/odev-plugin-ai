@@ -168,6 +168,18 @@ runs: they would otherwise shadow the git-managed ones and stay frozen at the ve
 copies themselves are kept in `~/.agents/skills`, so any local edit you made is still there — use `npx skills remove` to
 drop them for good. Skills you installed yourself and skills coming from another repository are never touched.
 
+## What the agent is told about the sandbox
+
+Every agent is told where its work is kept (its working directory and added folders, not its temporary home), how to
+reach its private PostgreSQL, and how the network filter answers.
+
+Agents read it from `~/.agents/SANDBOX.md`, which the shared `~/.agents/AGENTS.md` imports: before each run, odev adds
+that import once, at the end of the file, and creates `SANDBOX.md` empty. On the host it stays empty; inside the sandbox
+(Linux), odev mounts the rules over it for the run, so they reach every session, a resumed one included, without showing
+in the conversation. When that cannot work (the agent's instruction file is not linked to the shared one, the session
+starts in the home, or on macOS), Claude and opencode get the note in their system prompt, the other agents at the top
+of the first message.
+
 ## MCP servers
 
 MCP servers are configured per folder in `~/.config/odev/ai-mcp.json` (Odesk writes it from a project's settings),

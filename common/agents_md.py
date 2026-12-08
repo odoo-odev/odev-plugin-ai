@@ -49,12 +49,8 @@ def _replace_with_symlink(target: Path, canonical: Path) -> None:
     target.symlink_to(canonical)
 
 
-def _migrate_to_canonical(home: Path, canonical: Path) -> bool:
-    """Migrate a single unambiguous existing instruction file into ``canonical``.
-
-    Returns True when ``canonical`` exists after this step (or was migrated), False when
-    nothing could be migrated (either no real files exist, or conflicting real files do).
-    """
+def _real_instruction_files(home: Path) -> list[tuple[Path, bytes]]:
+    """The agents' own instruction files that are real, non-empty files, with their content."""
     real_files: list[tuple[Path, bytes]] = []
     for rel in AGENT_INSTRUCTION_TARGETS:
         path = home / rel
@@ -67,7 +63,16 @@ def _migrate_to_canonical(home: Path, canonical: Path) -> bool:
             continue
         if data:
             real_files.append((path, data))
+    return real_files
 
+
+def _migrate_to_canonical(home: Path, canonical: Path) -> bool:
+    """Migrate a single unambiguous existing instruction file into ``canonical``.
+
+    Returns True when ``canonical`` exists after this step (or was migrated), False when
+    nothing could be migrated (either no real files exist, or conflicting real files do).
+    """
+    real_files = _real_instruction_files(home)
     if not real_files:
         return False
 
@@ -132,3 +137,69 @@ def ensure_agents_md(home: Path | None = None) -> None:
             target.symlink_to(canonical)
     except OSError as e:
         logger.warning(f"Could not sync global AGENTS.md symlinks: {e}")
+
+
+SANDBOX_PATH = ".agents/SANDBOX.md"
+"""What an agent is told about odev's sandbox, relative to the user's home.
+
+Empty on the host: odev mounts the rules of its sandbox over it for the run, so the agents
+that read ``AGENTS.md`` learn them inside the sandbox only.
+"""
+
+SANDBOX_IMPORT = "@~/.agents/SANDBOX.md"
+"""The line of ``AGENTS.md`` importing ``SANDBOX.md``, for the agents that follow ``@`` imports."""
+
+SANDBOX_BLOCK = (
+    "In an odev sandbox, ~/.agents/SANDBOX.md describes the sandbox you run in: read it first, unless its "
+    f"content follows this line. Outside one it is empty.\n{SANDBOX_IMPORT}\n"
+)
+"""Added to ``AGENTS.md``: the import, and a sentence for the agents that do not follow it."""
+
+
+def has_sandbox_import(text: str) -> bool:
+    """Whether the content of an ``AGENTS.md`` imports ``SANDBOX.md``."""
+    return any(line.strip() == SANDBOX_IMPORT for line in text.splitlines())
+
+
+def ensure_sandbox_md(home: Path | None = None) -> None:
+    """Create an empty ``~/.agents/SANDBOX.md`` and import it from ``~/.agents/AGENTS.md``.
+
+    Without a shared ``AGENTS.md``, one holding only the import is created when no agent has
+    instructions of its own, then linked; when some have, they are left to the migration.
+    """
+    base = home or Path.home()
+    canonical = base / CANONICAL_PATH
+    sandbox = base / SANDBOX_PATH
+
+    try:
+        if canonical.is_file():
+            text = canonical.read_text()
+            if not has_sandbox_import(text):
+                canonical.write_text(f"{text.rstrip()}\n\n{SANDBOX_BLOCK}" if text.strip() else SANDBOX_BLOCK)
+        elif canonical.is_symlink() or canonical.exists() or _real_instruction_files(base):
+            return
+        else:
+            canonical.parent.mkdir(parents=True, exist_ok=True)
+            canonical.write_text(SANDBOX_BLOCK)
+            ensure_agents_md(base)
+
+        if not sandbox.exists() and not sandbox.is_symlink():
+            sandbox.touch()
+    except OSError as e:
+        logger.warning(f"Could not import {sandbox} from {canonical}: {e}")
+
+
+def sandbox_md_ready(home: Path, instructions_file: str | None) -> bool:
+    """Whether an agent reading ``instructions_file`` (relative to ``home``) gets ``SANDBOX.md``.
+
+    That is, the file is the shared ``AGENTS.md`` (through its link), which imports an existing
+    ``SANDBOX.md`` to mount the rules over.
+    """
+    canonical = home / CANONICAL_PATH
+    sandbox = home / SANDBOX_PATH
+    if not instructions_file or not sandbox.is_file() or sandbox.is_symlink():
+        return False
+    try:
+        return (home / instructions_file).samefile(canonical) and has_sandbox_import(canonical.read_text())
+    except OSError:
+        return False

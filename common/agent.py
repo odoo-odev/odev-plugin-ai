@@ -11,6 +11,7 @@ from odev.common.connectors.git import GITHUB_DOMAIN
 from odev.common.logging import logging
 from odev.common.mixins.framework import OdevFrameworkMixin
 
+from .agents_md import SANDBOX_PATH, sandbox_md_ready
 from .editor import PromptEditingAbortedError, edit_prompt
 from .handlers import get_agent_handler
 from .mcp import McpSetup, load_folder_servers
@@ -21,6 +22,14 @@ from .skills import extra_skill_repositories, skills_clone_path
 
 
 logger = logging.getLogger(__name__)
+
+
+GIT_NOTE = (
+    "Git hooks (`.git/hooks`) and repository configs (`.git/config`) are mounted read-only "
+    "to protect the host: `git commit` and `git checkout` work normally, and to run linters "
+    "without installing hooks use `pre-commit run` directly."
+)
+"""What the agent is told about the git files the sandbox protects."""
 
 
 def odoo_filestore_path(host_home: Path, database: str | None) -> Path | None:
@@ -290,18 +299,9 @@ class AgentCLI(OdevFrameworkMixin):
                 # its sockets and its folders must not outlive the run.
                 stop.callback(self._end_net_session, net)
 
-            # In the system prompt of an agent that has one, so that the note also reaches a
-            # session started without a prompt, and every resumed one. Otherwise only ever
-            # prefixed to a prompt there already is: handed to an agent started with nothing
-            # to do, the note becomes the first thing it is asked, and a run meant to open a
-            # conversation opens with the agent answering its own sandbox description
-            # instead of waiting.
-            note = self._environment_note(database, cwd, final_binds, host_home)
-            if net:
-                note = f"{note} {net.note()}"
-            system_prompt_args = [self.handler.system_prompt_flag, note] if self.handler.system_prompt_flag else []
-            if not system_prompt_args and prompt:
-                prompt = f"(Environment: {note})\n\n{prompt}"
+            prompt, system_prompt_args = self._hand_environment_note(
+                prompt, net, playground, final_binds, database, cwd, host_home
+            )
 
             agent_cmd, agent_dirs, agent_files = self._get_agent_setup(
                 prompt, resume, all_candidate_paths, host_home, command_servers
@@ -538,15 +538,95 @@ class AgentCLI(OdevFrameworkMixin):
                 "ephemeral PostgreSQL cluster. Use 'psql' to work directly with it."
             )
 
-        lines.append(
-            "Git hooks (`.git/hooks`) and repository configs (`.git/config`) are mounted read-only "
-            "to protect the host: `git commit` and `git checkout` work normally, and to run linters "
-            "without installing hooks use `pre-commit run` directly."
-        )
-
+        lines.append(GIT_NOTE)
         lines.append(self._tools_note())
 
         return "\n".join(lines)
+
+    def _sandbox_rules(self) -> str:
+        """Return the rules of the sandbox, the same for every session: the ``SANDBOX.md`` mounted for one.
+
+        What changes between sessions is left to what the agent sees for itself: its working
+        directory and added folders, and the variables of its environment.
+        """
+        lines = [
+            "# odev sandbox",
+            "",
+            "You are running in an odev sandbox, an isolated copy of the user's environment.",
+            "Your working directory and the folders added to your workspace are folders of the user's machine: "
+            "what you write there is kept after this session.",
+        ]
+        if self.sandbox.home_is_temporary:
+            lines.append(
+                "Your home directory (~) and /tmp are temporary: they are deleted when this session ends. Never "
+                "save there anything the user is meant to keep (a module, an archive, an export, a report), even "
+                "under a path that looks permanent such as ~/odoo/custom-addons."
+            )
+        lines += [
+            "Save what you make for the user in your working directory or a folder added to your workspace, and "
+            "give them its full path.",
+            "PostgreSQL is private to this session: `psql` reaches an ephemeral cluster. When PGDATABASE is set, "
+            "it names a copy of the user's database of that name (an empty one if there was none): you can safely "
+            "modify it, the user's data is not affected.",
+            GIT_NOTE,
+            "When HTTPS_PROXY is set, only the hosts the user allowed are reachable, through that proxy; a refused "
+            "host answers 403 with the reason, ask the user to allow it rather than working around it. A port you "
+            "listen on (an Odoo server, say) is then published on the user's 127.0.0.1, on the same port when it "
+            "is free: the mapping is in the file named by ODEV_AI_NET_PORTS.",
+            self._tools_note(),
+        ]
+        return "\n".join(lines) + "\n"
+
+    def _hand_environment_note(  # noqa: PLR0913 - what the note is built from
+        self,
+        prompt: str | None,
+        net: NetSession | None,
+        playground: Path,
+        final_binds: list[tuple[Path, Path, bool, bool]],
+        database: str | None,
+        cwd: str,
+        host_home: Path,
+    ) -> tuple[str | None, list[str]]:
+        """Tell the agent about its sandbox: return ``(prompt, system prompt arguments)``.
+
+        In the ``SANDBOX.md`` its global instructions import, the same for every agent, or else
+        in the system prompt of an agent that has a flag for it: either way the note also
+        reaches a session started without a prompt, and every resumed one, without showing
+        in the conversation. Otherwise only ever prefixed to a prompt there already is: handed
+        to an agent started with nothing to do, the note becomes the first thing it is asked,
+        and a run meant to open a conversation opens with the agent answering its own sandbox
+        description instead of waiting.
+        """
+        # The rules say the working directory is kept: not so for a session started in the home.
+        cwd_kept = any(Path(cwd) == dst for _, dst, ro, primary in final_binds if primary and not ro)
+        if cwd_kept and self._mount_sandbox_rules(playground, final_binds, host_home):
+            return prompt, []
+
+        note = self._environment_note(database, cwd, final_binds, host_home)
+        if net:
+            note = f"{note} {net.note()}"
+        if self.handler.system_prompt_flag:
+            return prompt, [self.handler.system_prompt_flag, note]
+        return (f"(Environment: {note})\n\n{prompt}" if prompt else prompt), []
+
+    def _mount_sandbox_rules(
+        self, playground: Path, final_binds: list[tuple[Path, Path, bool, bool]], host_home: Path
+    ) -> bool:
+        """Mount the rules of the sandbox over the empty ``~/.agents/SANDBOX.md``, if the agent imports it.
+
+        bwrap can mount over a file, the macOS sandbox cannot.
+        """
+        if not sys.platform.startswith("linux") or not sandbox_md_ready(host_home, self.handler.instructions_file):
+            return False
+        rules = playground / "rules" / "SANDBOX.md"
+        try:
+            rules.parent.mkdir(parents=True, exist_ok=True)
+            rules.write_text(self._sandbox_rules())
+        except OSError as e:
+            logger.warning(f"Could not write the rules of the sandbox, they go in the prompt: {e}")
+            return False
+        final_binds.append((rules.resolve(), host_home / SANDBOX_PATH, True, False))
+        return True
 
     @staticmethod
     def _tools_note() -> str:
