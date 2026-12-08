@@ -17,6 +17,7 @@ import binascii
 import mimetypes
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import urllib.parse
@@ -162,6 +163,31 @@ def _read_clipboard() -> str:
     )
 
 
+PROBE_TIMEOUT = 1
+"""Seconds a clipboard probe may take: xclip waits on the app that made the copy, which may hang."""
+
+
+def _read_flavour(mimetype: str) -> bytes:
+    """Return one flavour of the clipboard, or b"" when it is missing or cannot be read.
+
+    Only the tool of the running session is asked (wl-paste on Wayland, xclip on X11), and
+    briefly: these probes only decide what to tell the developer, and run before the agent
+    starts, so a frozen browser tab must not hold the start up for long.
+    """
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-paste"):
+        command = ["wl-paste", "--no-newline", "--type", mimetype]
+    elif os.environ.get("DISPLAY") and shutil.which("xclip"):
+        command = ["xclip", "-selection", "clipboard", "-o", "-t", mimetype]
+    else:
+        return b""
+
+    try:
+        result = subprocess.run(command, capture_output=True, check=True, timeout=PROBE_TIMEOUT)  # noqa: S603 - fixed argv
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        return b""
+    return result.stdout
+
+
 SOURCE_URL_TYPES = ("text/x-moz-url-priv", "chromium/x-source-url")
 """Clipboard flavours naming the page a selection was copied on: Firefox's, Chromium's."""
 
@@ -188,17 +214,8 @@ def read_clipboard_source_url() -> str | None:
     the source is a hint, the pasted text is what matters.
     """
     for mimetype in SOURCE_URL_TYPES:
-        for command in (
-            ["wl-paste", "--no-newline", "--type", mimetype],
-            ["xclip", "-selection", "clipboard", "-o", "-t", mimetype],
-        ):
-            try:
-                result = subprocess.run(command, capture_output=True, check=True, timeout=5)  # noqa: S603 - fixed argv
-            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                continue
-
-            if url := _decode_source_url(result.stdout):
-                return url
+        if url := _decode_source_url(_read_flavour(mimetype)):
+            return url
 
     return None
 
@@ -265,20 +282,7 @@ def clipboard_is_odoo_copy() -> bool:
     length prefixes, so the NUL bytes are dropped before looking for the mark. A missing
     tool or flavour only means no: this decides whether to wait for the copy, nothing more.
     """
-    for mimetype in CUSTOM_DATA_TYPES:
-        for command in (
-            ["wl-paste", "--no-newline", "--type", mimetype],
-            ["xclip", "-selection", "clipboard", "-o", "-t", mimetype],
-        ):
-            try:
-                result = subprocess.run(command, capture_output=True, check=True, timeout=5)  # noqa: S603 - fixed argv
-            except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                continue
-
-            if ODOO_EDITOR_MARK in result.stdout.replace(b"\x00", b""):
-                return True
-
-    return False
+    return any(ODOO_EDITOR_MARK in _read_flavour(mimetype).replace(b"\x00", b"") for mimetype in CUSTOM_DATA_TYPES)
 
 
 def _to_text(content: str) -> str:
