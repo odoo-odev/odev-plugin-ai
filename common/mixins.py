@@ -430,12 +430,13 @@ class AICommandMixin:
             )
             logger.warning(f"Database '{database_name}' appears to contain customer data ({reason}).")
 
+            # Before --yolo: asking for the data explicitly wins over the default of leaving it out.
+            if getattr(self.args, "allow_customer_data", False):
+                return True
+
             if self.args.yolo:
                 # YOLO: don't clone sensible data, but proceed
                 return False
-
-            if getattr(self.args, "allow_customer_data", False):
-                return True
 
             if not self.console.confirm(
                 f"Are you sure you want to proceed with AI operations on database '{database_name}'?",
