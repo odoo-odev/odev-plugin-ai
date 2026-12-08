@@ -210,3 +210,22 @@ def test_nothing_to_rescue(tmp_path: Path) -> None:
     sandbox = SimpleNamespace(odev=SimpleNamespace(home_path=tmp_path / "odev"))
     assert Sandbox._rescue_home_files(sandbox, home, set()) is None
     assert not (tmp_path / "odev").exists()
+
+
+# --- Rust toolchain --------------------------------------------------------------
+
+
+def test_rust_toolchain_is_read_only_and_cargo_home_is_not_the_users(tmp_path: Path) -> None:
+    (tmp_path / ".rustup").mkdir()
+    agent = SimpleNamespace(odev=SimpleNamespace(path=tmp_path / "odev"))
+    env = AgentCLI._build_env(agent, tmp_path, "/usr/bin", None)
+    assert env["RUSTUP_HOME"] == str(tmp_path / ".rustup")
+    assert env["CARGO_HOME"] == str(tmp_path / ".cache" / "odev-ai" / "cargo")
+    assert AgentCLI._build_sandbox_path(agent, None, tmp_path).split(":").count(str(tmp_path / ".cargo" / "bin")) == 1
+
+
+def test_no_rust_environment_without_rustup(tmp_path: Path) -> None:
+    agent = SimpleNamespace(odev=SimpleNamespace(path=tmp_path / "odev"))
+    env = AgentCLI._build_env(agent, tmp_path, "/usr/bin", None)
+    assert "RUSTUP_HOME" not in env
+    assert "CARGO_HOME" not in env

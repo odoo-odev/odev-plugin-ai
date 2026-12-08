@@ -43,6 +43,10 @@ following tools must be installed on your host system:
     curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh
     rtk init --global
     ```
+-   **Rust (rustup)**: optional, to work on Rust projects (cargo, rustc, rustfmt, clippy). `~/.rustup` and
+    `~/.cargo/bin` are bound **read-only**; the agent can build in its workspace but cannot alter the toolchain.
+    Cargo's home is a separate cache (`~/.cache/odev-ai/cargo`), so `~/.cargo/config.toml` and registry tokens
+    (`credentials.toml`) are never exposed.
 -   **Node.js & npm (npx)**: Essential for automatic browser provisioning (Chrome) during tour tests and AI-driven UI
     validation.
     ```bash
@@ -62,7 +66,9 @@ select your preferred LLM provider and enter the corresponding API key.
 ## Commands
 
 The plugin adds standalone commands and enhances three existing `odev` commands with an `--ai` flag. All of them
-launch a CLI AI agent sandboxed with `bwrap`, pre-loaded with the relevant [skills](#skills).
+launch a CLI AI agent sandboxed with `bwrap` (or `sandbox-exec` on macOS), pre-loaded with the relevant
+[skills](#skills). Inside the sandbox, `.git/hooks`, `.git/config` and worktree `.git` pointers are mounted read-only
+to protect the host, and Odesk's own config/storage directories are masked.
 
 | Command | Description |
 | --- | --- |

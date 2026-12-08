@@ -31,7 +31,12 @@ from pathlib import Path
 from odev.common.console import console
 from odev.common.logging import logging
 
-from .base import ExecutionSpec, Sandbox
+from .base import (
+    PROTECTED_DESK_DIRS_RELATIVE,
+    ExecutionSpec,
+    Sandbox,
+    collect_git_protection_binds,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -87,6 +92,7 @@ DENY_USER_SECRETS_RELATIVE: tuple[str, ...] = (
     "Library/Mail",
     "Library/Messages",
     "Library/Safari",
+    *PROTECTED_DESK_DIRS_RELATIVE,
 )
 
 #: Subpaths the agent ALWAYS gets RW access to, regardless of the spec.
@@ -303,6 +309,16 @@ class SeatbeltSandbox(Sandbox):
         lines.append(";; (these override the broader denies above for paths inside them)")
         lines.extend(f"(allow file-write* (literal {_sbpl_quote(lit)}))" for lit in rw_lit)
         lines.extend(f"(allow file-write* (subpath {_sbpl_quote(p)}))" for p in rw_subpaths)
+
+        git_ro_binds = [(src, dst) for src, dst, ro in collect_git_protection_binds(spec.final_binds) if ro]
+        if git_ro_binds:
+            lines.append("")
+            lines.append(";; --- Block writes to git hooks and config ------------------")
+            for src, dst in git_ro_binds:
+                rule = "subpath" if src.is_dir() else "literal"
+                lines.extend(
+                    f"(deny file-write* ({rule} {_sbpl_quote(expanded)}))" for expanded in _expand_paths([dst])
+                )
 
         return "\n".join(lines) + "\n"
 
