@@ -7,6 +7,8 @@ options that execute on the host outside the sandbox, while ``.git`` itself stay
 read-write (and pinned as a mountpoint) so ``git commit`` and ``git checkout`` work.
 """
 
+import shutil
+import subprocess
 from pathlib import Path
 
 from odev.plugins.odev_plugin_ai.common.sandbox.base import (
@@ -79,6 +81,41 @@ def test_recursive_discovery_finds_nested_repos_and_worktrees(tmp_path: Path) ->
     assert by_dst[group_b / "config"] is True
 
     assert by_dst[wt_git_file] is True
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(  # noqa: S603 - fixed argv, test-owned arguments
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],  # noqa: S607 - git resolved on PATH
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        env={"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "PATH": "/usr/bin:/bin"},
+    )
+
+
+def test_worktree_outside_writable_binds_has_its_metadata_read_only(tmp_path: Path) -> None:
+    """A worktree the sandbox cannot see looks prunable there: its metadata must not be deletable."""
+    workspace = tmp_path / "workspace"
+    repo = workspace / "repo"
+    repo.mkdir(parents=True)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "init")
+    _git(repo, "worktree", "add", "-q", "-b", "inside", str(workspace / "inside"))
+    _git(repo, "worktree", "add", "-q", "-b", "outside", str(tmp_path / "outside"))
+    _git(repo, "worktree", "add", "-q", "-b", "dead", str(tmp_path / "dead"))
+    shutil.rmtree(tmp_path / "dead")
+    admin = repo / ".git" / "worktrees"
+
+    result = collect_git_protection_binds([_bind(workspace), _bind(tmp_path / "outside", ro=True)])
+    by_dst = {dst: ro for _src, dst, ro in result}
+
+    assert by_dst[admin / "outside"] is True
+    assert admin / "outside" / "gitdir" not in by_dst
+    # Commits in a visible worktree write HEAD, index and logs into its metadata folder.
+    assert admin / "inside" not in by_dst
+    assert by_dst[admin / "inside" / "gitdir"] is True
+    assert admin / "dead" not in by_dst
+    assert by_dst[admin / "dead" / "gitdir"] is True
 
 
 def test_submodules_under_git_modules_are_protected(tmp_path: Path) -> None:

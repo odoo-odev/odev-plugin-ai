@@ -74,7 +74,8 @@ nothing: the sandbox there reaches the Keychain.
 The plugin adds standalone commands and enhances three existing `odev` commands with an `--ai` flag. All of them
 launch a CLI AI agent sandboxed with `bwrap` (or `sandbox-exec` on macOS), pre-loaded with the relevant
 [skills](#skills). Inside the sandbox, `.git/hooks`, `.git/config` and worktree `.git` pointers are mounted read-only
-to protect the host, and Odesk's own config/storage directories are masked.
+to protect the host, and Odesk's own config/storage directories are masked. The git metadata of a worktree living
+outside the folders opened for the agent is read-only too, so `git worktree prune` cannot break it.
 
 | Command | Description |
 | --- | --- |

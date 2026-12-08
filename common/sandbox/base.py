@@ -72,13 +72,61 @@ _GIT_PROTECTED_ENTRIES: tuple[str, ...] = ("hooks", "config", "config.worktree")
 _GIT_WORKTREE_PROTECTED_ENTRIES: tuple[str, ...] = ("config.worktree", "gitdir")
 
 
-def _collect_git_dir_binds(git_dir: Path, guest_git_dir: Path) -> list[tuple[Path, Path, bool]]:
+def _worktree_outside_binds(admin_dir: Path, writable_roots: list[Path]) -> bool:
+    """Tell whether a live worktree's folder lies outside every writable bind.
+
+    ``admin_dir/gitdir`` holds the path (absolute, or relative to ``admin_dir``) of the
+    worktree's ``.git`` file. A worktree whose folder is gone on the host as well is dead,
+    not hidden: it is left to the user to prune.
+    """
+    try:
+        pointer = (admin_dir / "gitdir").read_text().strip()
+    except OSError:
+        return False
+    if not pointer:
+        return False
+    folder = (admin_dir / pointer).parent
+    if not folder.is_dir():
+        return False
+    folder = folder.resolve()
+    return not any(folder.is_relative_to(root) for root in writable_roots)
+
+
+def _collect_worktree_binds(
+    worktrees_dir: Path, guest_worktrees_dir: Path, writable_roots: list[Path]
+) -> list[tuple[Path, Path, bool]]:
+    """Return the read-only mounts protecting the metadata of each worktree of a repository."""
+    result: list[tuple[Path, Path, bool]] = []
+    if not worktrees_dir.is_dir() or worktrees_dir.is_symlink():
+        return result
+    with contextlib.suppress(OSError):
+        for wt in sorted(worktrees_dir.iterdir()):
+            if not wt.is_dir() or wt.is_symlink():
+                continue
+            guest_wt = guest_worktrees_dir / wt.name
+            if _worktree_outside_binds(wt, writable_roots):
+                result.append((wt, guest_wt, True))
+                continue
+            for entry in _GIT_WORKTREE_PROTECTED_ENTRIES:
+                src = wt / entry
+                if src.exists() and not src.is_symlink():
+                    result.append((src, guest_wt / entry, True))
+    return result
+
+
+def _collect_git_dir_binds(
+    git_dir: Path, guest_git_dir: Path, writable_roots: list[Path]
+) -> list[tuple[Path, Path, bool]]:
     """Return ``(src, dst, ro)`` mounts protecting a ``.git`` directory without breaking commits.
 
     The ``.git`` directory itself is bound read-write so it becomes a mountpoint (blocking
     ``mv .git .git.bak && cp -r ...`` with ``EBUSY``), while ``hooks``, ``config``, and
     ``config.worktree`` are bound read-only on top of it. Submodule gitdirs under
     ``.git/modules`` and worktree metadata under ``.git/worktrees`` receive the same treatment.
+
+    A worktree whose folder is outside ``writable_roots`` is invisible in the sandbox, so git
+    there sees it as prunable: its whole ``.git/worktrees/<name>`` is bound read-only, or
+    ``git worktree prune`` would delete the metadata of a worktree alive on the host.
     """
     result: list[tuple[Path, Path, bool]] = [(git_dir, guest_git_dir, False)]
 
@@ -87,16 +135,7 @@ def _collect_git_dir_binds(git_dir: Path, guest_git_dir: Path) -> list[tuple[Pat
         if src.exists() and not src.is_symlink():
             result.append((src, guest_git_dir / entry, True))
 
-    worktrees_dir = git_dir / "worktrees"
-    if worktrees_dir.is_dir() and not worktrees_dir.is_symlink():
-        with contextlib.suppress(OSError):
-            for wt in sorted(worktrees_dir.iterdir()):
-                if not wt.is_dir() or wt.is_symlink():
-                    continue
-                for entry in _GIT_WORKTREE_PROTECTED_ENTRIES:
-                    src = wt / entry
-                    if src.exists() and not src.is_symlink():
-                        result.append((src, guest_git_dir / "worktrees" / wt.name / entry, True))
+    result.extend(_collect_worktree_binds(git_dir / "worktrees", guest_git_dir / "worktrees", writable_roots))
 
     modules_dir = git_dir / "modules"
     if modules_dir.is_dir() and not modules_dir.is_symlink():
@@ -128,12 +167,14 @@ def collect_git_protection_binds(
     - For each ``.git`` directory: ``.git`` itself is mounted RW (pinning it as a mountpoint)
       and ``.git/hooks``, ``.git/config``, ``.git/config.worktree`` (plus submodule/worktree
       equivalents) are mounted RO. ``git commit``, ``git checkout``, and ``pre-commit run``
-      continue to work normally.
+      continue to work normally. The metadata of a worktree living outside every writable
+      bind is mounted RO as a whole, so it cannot be pruned from inside the sandbox.
     - For each ``.git`` file (worktree or submodule ``gitdir:`` pointer): the file is mounted RO
       so it cannot be redirected to a forged gitdir inside the workspace.
     """
     result: list[tuple[Path, Path, bool]] = []
     seen_dst: set[Path] = set()
+    writable_roots = [src.resolve() for src, _dst, ro, _primary in binds if not ro]
 
     def add(item: tuple[Path, Path, bool]) -> None:
         if item[1] not in seen_dst:
@@ -150,7 +191,7 @@ def collect_git_protection_binds(
                 git_dir = current / ".git"
                 if not git_dir.is_symlink():
                     guest_git_dir = dst / git_dir.relative_to(src)
-                    for item in _collect_git_dir_binds(git_dir, guest_git_dir):
+                    for item in _collect_git_dir_binds(git_dir, guest_git_dir, writable_roots):
                         add(item)
             elif ".git" in filenames:
                 git_file = current / ".git"
