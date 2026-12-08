@@ -186,31 +186,3 @@ def test_copy_database_parallel_error_handling(
     monkeypatch.setattr(subprocess, "run", lambda _cmd, **_kwargs: next(results))
 
     assert sandbox._copy_database_parallel("demo", tmp_path / "host", tmp_path / "ephemeral", "alice") is expected
-
-
-def test_init_data_dir_caches_and_reuses_template(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    cache_home = tmp_path / "cache"
-    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
-    sandbox = object.__new__(PostgresSandbox)
-    monkeypatch.setattr(sandbox, "_pg_major_version", lambda: "18")
-
-    initdb_calls: list[Path] = []
-
-    def fake_initdb(target: Path) -> None:
-        initdb_calls.append(target)
-        target.mkdir(parents=True, exist_ok=True)
-        (target / "PG_VERSION").write_text("18\n")
-
-    monkeypatch.setattr(sandbox, "_run_initdb", fake_initdb)
-
-    first = tmp_path / "data1"
-    second = tmp_path / "data2"
-    first.mkdir()
-    second.mkdir()
-
-    sandbox._init_data_dir(first)
-    sandbox._init_data_dir(second)
-
-    assert len(initdb_calls) == 1
-    assert (first / "PG_VERSION").read_text() == "18\n"
-    assert (second / "PG_VERSION").read_text() == "18\n"

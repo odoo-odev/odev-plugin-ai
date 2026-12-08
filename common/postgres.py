@@ -5,7 +5,6 @@ import re
 import shutil
 import signal
 import subprocess
-import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -671,70 +670,6 @@ class PostgresSandbox(OdevFrameworkMixin):
             capture_output=True,
         )
 
-    def _pg_major_version(self) -> str | None:
-        """Return the major version of the resolved `initdb` binary, or None if unreadable."""
-        try:
-            out = subprocess.check_output(  # noqa: S603 - local initdb binary, no shell
-                [self._get_pg_bin("initdb"), "--version"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        match = re.search(r"\(PostgreSQL\)\s+(\d+)", out)
-        return match.group(1) if match else None
-
-    def _get_or_create_template(self) -> Path | None:
-        """Return a cached empty `initdb` directory for the current PG major version."""
-        major = self._pg_major_version()
-        if major is None:
-            return None
-        cache_root = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "odev-ai"
-        template = cache_root / f"pg-template-{major}"
-        if (template / "PG_VERSION").is_file():
-            return template
-
-        tmp = cache_root / f".pg-template-{major}.{os.getpid()}.tmp"
-        try:
-            cache_root.mkdir(parents=True, exist_ok=True)
-            shutil.rmtree(tmp, ignore_errors=True)
-            self._run_initdb(tmp)
-            try:
-                tmp.rename(template)
-            except OSError:
-                # Another concurrent session won the race and created the template first.
-                shutil.rmtree(tmp, ignore_errors=True)
-        except Exception as e:  # noqa: BLE001 - fall back to direct initdb
-            logger.debug(f"Could not populate PG template cache at {template}: {e}")
-            shutil.rmtree(tmp, ignore_errors=True)
-            return None
-        return template if (template / "PG_VERSION").is_file() else None
-
-    @staticmethod
-    def _copy_template(template: Path, data_dir: Path) -> bool:
-        """Copy a cached `initdb` template into `data_dir`, using CoW reflinks when available."""
-        cp_cmd = (
-            ["cp", "-c", "-R", f"{template}/.", str(data_dir)]
-            if sys.platform == "darwin"
-            else ["cp", "--reflink=auto", "-a", f"{template}/.", str(data_dir)]
-        )
-        try:
-            res = subprocess.run(cp_cmd, capture_output=True, check=False)  # noqa: S603 - fixed local cp args
-            if res.returncode != 0:
-                shutil.copytree(template, data_dir, dirs_exist_ok=True)
-            data_dir.chmod(0o700)
-        except OSError as e:
-            logger.debug(f"Could not copy PG template {template} into {data_dir}: {e}")
-            return False
-        return True
-
-    def _init_data_dir(self, data_dir: Path) -> None:
-        """Populate `data_dir` from the cached `initdb` template, falling back to `initdb`."""
-        template = self._get_or_create_template()
-        if template is not None and self._copy_template(template, data_dir):
-            return
-        self._run_initdb(data_dir)
-
     def _start_ephemeral_postgres(self, socket_dir: Path, data_dir: Path) -> subprocess.Popen | None:
         """Initialize and start an ephemeral PostgreSQL cluster."""
         try:
@@ -745,7 +680,7 @@ class PostgresSandbox(OdevFrameworkMixin):
             # run as a superuser, so it must connect as that non-privileged role, not
             # as the bootstrap one.
             user = Path.home().name
-            self._init_data_dir(data_dir)
+            self._run_initdb(data_dir)
 
             # Start postgres listening ONLY on unix socket in socket_dir.
             # `start_new_session=True` makes the postgres backend its own
