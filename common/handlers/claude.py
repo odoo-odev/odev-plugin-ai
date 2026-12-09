@@ -36,6 +36,9 @@ an older one keeps underscores where a newer one dashes them - so a name built h
 compared against names that were built by something else.
 """
 
+DEFAULT_PERMISSION_MODE = "acceptEdits"
+"""The mode of a session started without -y when the user's Claude settings name none."""
+
 
 class ClaudeHandler(BaseAgentHandler):
     system_prompt_flag = "--append-system-prompt"
@@ -214,12 +217,28 @@ class ClaudeHandler(BaseAgentHandler):
             # allows all of them, so a prompt telling the agent to call an MCP tool does
             # not turn into a permission prompt per tool.
             allowed_tools.extend(f"mcp__{server}" for server in mcp_server_names)
-            cmd.extend(["--permission-mode", "acceptEdits", "--allowedTools", ",".join(allowed_tools)])
+            cmd.extend(["--allowedTools", ",".join(allowed_tools)])
+            if not self._has_user_permission_mode():
+                cmd.extend(["--permission-mode", DEFAULT_PERMISSION_MODE])
         if model and model != "auto":
             cmd.extend(["--model", model])
         for path in self._guest_paths(all_candidate_paths):
             cmd.extend(["--add-dir", path])
         return cmd
+
+    def _has_user_permission_mode(self) -> bool:
+        """Whether the user's ``~/.claude/settings.json`` names a ``permissions.defaultMode``.
+
+        Then Claude Code starts as its own settings say, as it does outside odev; else odev
+        starts it in acceptEdits rather than Claude Code's own default, which asks before
+        every edit.
+        """
+        try:
+            settings = json.loads((Path(self.host_home) / ".claude" / "settings.json").read_text())
+        except (OSError, ValueError):
+            return False
+        permissions = settings.get("permissions") if isinstance(settings, dict) else None
+        return isinstance(permissions, dict) and bool(permissions.get("defaultMode"))
 
     @staticmethod
     def mcp_config(servers: dict) -> dict:

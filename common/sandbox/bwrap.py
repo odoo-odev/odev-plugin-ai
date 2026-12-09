@@ -270,6 +270,10 @@ class BwrapSandbox(Sandbox):
                 "--ro-bind-try",
                 str(host_home / ".local/bin"),
                 str(host_home / ".local/bin"),
+                # opencode's own installer puts it here; read-only like the other binaries.
+                "--ro-bind-try",
+                str(host_home / ".opencode/bin"),
+                str(host_home / ".opencode/bin"),
                 # Rust toolchain (rustup), read-only: only the binaries of ~/.cargo, not its
                 # config or credentials. Cargo's own cache is under ~/.cache (see AgentCLI).
                 "--ro-bind-try",
@@ -368,6 +372,7 @@ class BwrapSandbox(Sandbox):
             ".local/share/fonts",
             ".npm-global",
             ".local/bin",
+            ".opencode/bin",
             ".rustup",
             ".cargo/bin",
             ".local/share/Odoo",

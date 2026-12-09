@@ -51,6 +51,32 @@ def which_agent(name: str) -> str | None:
     return None
 
 
+AGENT_BINARIES: dict[str, tuple[str, str | None]] = {
+    "opencode-cli": ("opencode", ".opencode/bin/opencode"),
+}
+"""The binary of an agent whose odev name is not its command, and where its installer puts it.
+
+opencode's own installer drops it in ``~/.opencode/bin``, on PATH only for the shells whose
+startup file it edits: a launcher (Odesk) started from the desktop does not have it.
+"""
+
+
+def find_agent(cli: str, home: Path | None = None) -> str | None:
+    """Return the absolute path of the binary of the agent odev calls ``cli``, or None.
+
+    :param cli: The agent as odev names it (``--cli``), which may differ from its command.
+    :param home: The home to look for its default install in, the current user's by default.
+    """
+    name, default_install = AGENT_BINARIES.get(cli, (cli, None))
+    if found := which_agent(name):
+        return found
+    if default_install:
+        path = (home or Path.home()) / default_install
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
 class BaseAgentHandler:
     resolves_latest_natively: bool = False
     """Whether the CLI resolves "the latest session" on its own.
