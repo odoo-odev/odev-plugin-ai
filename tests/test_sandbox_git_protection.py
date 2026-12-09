@@ -9,10 +9,15 @@ read-write (and pinned as a mountpoint) so ``git commit`` and ``git checkout`` w
 
 from pathlib import Path
 
+import pytest
+
+from odev.plugins.odev_plugin_ai.common.sandbox import base
 from odev.plugins.odev_plugin_ai.common.sandbox.base import (
     ExecutionSpec,
     collect_git_protection_binds,
     collect_protected_config_masks,
+    forget_git_entries,
+    prefetch_git_entries,
 )
 from odev.plugins.odev_plugin_ai.common.sandbox.bwrap import BwrapSandbox
 from odev.plugins.odev_plugin_ai.common.sandbox.seatbelt import SeatbeltSandbox
@@ -27,6 +32,18 @@ def _make_repo(path: Path, *, with_worktree_config: bool = False) -> Path:
     if with_worktree_config:
         (git_dir / "config.worktree").write_text("[core]\n")
     return git_dir
+
+
+@pytest.fixture(autouse=True)
+def _no_leftover_scans():
+    base._git_scans.clear()
+    yield
+    base._git_scans.clear()
+
+
+def _wait_for_scans() -> None:
+    for _started, future in list(base._git_scans.values()):
+        future.result(timeout=10)
 
 
 def _bind(src: Path, dst: Path | None = None, ro: bool = False, primary: bool = True) -> tuple[Path, Path, bool, bool]:
@@ -135,6 +152,40 @@ def test_remapped_bind_preserves_guest_destination(tmp_path: Path) -> None:
         (git_dir / "hooks", guest_ws / "repo" / ".git" / "hooks", True),
         (git_dir / "config", guest_ws / "repo" / ".git" / "config", True),
     ]
+
+
+def test_scan_started_ahead_of_time_is_used(tmp_path: Path) -> None:
+    git_dir = _make_repo(tmp_path / "repo")
+    prefetch_git_entries([tmp_path])
+    _wait_for_scans()
+
+    # Made after the scan: proves the result comes from the scan started ahead of time.
+    _make_repo(tmp_path / "later")
+
+    result = collect_git_protection_binds([_bind(tmp_path)])
+
+    assert [dst for _src, dst, ro in result if not ro] == [git_dir]
+    assert base._git_scans == {}
+
+
+def test_stale_or_forgotten_scans_are_walked_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    stale_root, skills_root = tmp_path / "stale", tmp_path / "skills"
+    _make_repo(stale_root / "repo")
+    _make_repo(skills_root / "repo")
+    prefetch_git_entries([stale_root, skills_root])
+    _wait_for_scans()
+
+    late_stale = _make_repo(stale_root / "later")
+    late_skills = _make_repo(skills_root / "cloned")
+    started, future = base._git_scans[stale_root]
+    base._git_scans[stale_root] = (started - base._GIT_SCAN_MAX_AGE - 1, future)
+    forget_git_entries([skills_root / "cloned"])
+
+    result = collect_git_protection_binds([_bind(stale_root), _bind(skills_root)])
+    pinned = [dst for _src, dst, ro in result if not ro]
+
+    assert late_stale in pinned
+    assert late_skills in pinned
 
 
 def test_bwrap_layers_git_protection_after_workspace_binds(tmp_path: Path) -> None:

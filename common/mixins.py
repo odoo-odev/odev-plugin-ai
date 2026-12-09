@@ -27,8 +27,18 @@ from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
 from odev.plugins.odev_plugin_ai.common.agents_md import ensure_agents_md, ensure_sandbox_md
 from odev.plugins.odev_plugin_ai.common.handlers.base import find_agent
 from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
+from odev.plugins.odev_plugin_ai.common.sandbox.base import (
+    forget_git_entries,
+    prefetch_git_entries,
+    writable_infrastructure,
+)
 from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report
-from odev.plugins.odev_plugin_ai.common.skills import ensure_skills
+from odev.plugins.odev_plugin_ai.common.skills import (
+    SKILLS_REPO,
+    ensure_skills,
+    extra_skill_repositories,
+    skills_clone_path,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -676,6 +686,11 @@ class AICommandMixin:
         """Helper to run the AI agent with common Odoo-related sandbox paths."""
         explicit_version = version or self.args.version
         sandbox_dirs = self._get_sandbox_dirs(database, explicit_version)
+        extra_dirs = [str(d) for d in self.args.dirs]
+
+        # The search for the repositories to protect takes seconds: it runs while the secret
+        # scan, the questions below and PostgreSQL take their own time.
+        prefetch_git_entries([*sandbox_dirs, *extra_dirs, *writable_infrastructure(self.odev)])
 
         # The venv is picked from the version the developer named, then from the checkout
         # they are standing in - but only when no database is given, whose own version is
@@ -695,7 +710,6 @@ class AICommandMixin:
         if self.args.keep_db is not None and not database:
             logger.warning("--keep-db needs a database cloned into the sandbox: nothing will be kept.")
 
-        extra_dirs = [str(d) for d in self.args.dirs]
         if not self._ensure_no_secrets(sandbox_dirs, [*extra_dirs, *(extra_ro_bind_dirs or [])]):
             return False
 
@@ -711,6 +725,9 @@ class AICommandMixin:
             version=skills_version,
             refresh=not getattr(self.args, "headless", False),
         )
+        # A skills repository cloned just now holds a .git the search, started before, may have missed.
+        repos = [SKILLS_REPO, *extra_skill_repositories(self.config)]
+        forget_git_entries(skills_clone_path(self.odev, repo) for repo in repos)
 
         return agent.run(
             prompt,
