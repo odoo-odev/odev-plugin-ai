@@ -60,6 +60,7 @@ def test_recursive_discovery_finds_nested_repos_and_worktrees(tmp_path: Path) ->
     wt_meta.mkdir(parents=True)
     (wt_meta / "gitdir").write_text(str(wt_git_file))
     (wt_meta / "config.worktree").write_text("[core]\n")
+    (wt_meta / "commondir").write_text("../..\n")
 
     result = collect_git_protection_binds([_bind(tmp_path)])
     by_dst = {dst: ro for _src, dst, ro in result}
@@ -69,6 +70,7 @@ def test_recursive_discovery_finds_nested_repos_and_worktrees(tmp_path: Path) ->
     assert by_dst[repo_a / "config"] is True
     assert by_dst[wt_meta / "gitdir"] is True
     assert by_dst[wt_meta / "config.worktree"] is True
+    assert by_dst[wt_meta / "commondir"] is True
 
     assert by_dst[nested] is False
     assert by_dst[nested / "hooks"] is True

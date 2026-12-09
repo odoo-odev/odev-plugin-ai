@@ -13,6 +13,7 @@ skip where PostgreSQL's server binaries are absent. One assertion per behaviour,
 the first failure never hides the rest.
 """
 
+import contextlib
 import os
 import shutil
 import signal
@@ -53,7 +54,7 @@ def _resolved(sandbox: PostgresSandbox, name: str) -> str | None:
 
 def _psql(cluster: SimpleNamespace, sql: str, user: str = _BOOTSTRAP_SUPERUSER, database: str = "postgres") -> str:
     """Run a one-shot query against the cluster and return its unaligned, tuples-only output."""
-    result = subprocess.run(
+    result = subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
         [
             cluster.sandbox._get_pg_bin("psql"),
             "-h",
@@ -97,14 +98,10 @@ def cluster() -> SimpleNamespace:
     try:
         yield SimpleNamespace(sandbox=sandbox, socket_dir=socket_dir, process=process)
     finally:
-        try:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        try:
+        with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
         shutil.rmtree(socket_dir, ignore_errors=True)
         shutil.rmtree(data_dir, ignore_errors=True)
 
@@ -163,8 +160,27 @@ def test_odev_database_exists(cluster: SimpleNamespace) -> None:
 @host_user_is_distinct
 def test_agent_role_can_create_a_database(cluster: SimpleNamespace) -> None:
     """Connecting as the host user — exactly as odev does in the sandbox — creates a database."""
-    _psql(cluster, 'CREATE DATABASE "probe_db" ENCODING \'UTF8\' TEMPLATE template0', user=HOST_USER)
+    _psql(cluster, "CREATE DATABASE \"probe_db\" ENCODING 'UTF8' TEMPLATE template0", user=HOST_USER)
     try:
         assert _psql(cluster, "SELECT 1 FROM pg_database WHERE datname = 'probe_db'") == "1"
     finally:
         _psql(cluster, 'DROP DATABASE IF EXISTS "probe_db"')
+
+
+def _vector_available(cluster: SimpleNamespace) -> bool:
+    return _psql(cluster, "SELECT 1 FROM pg_available_extensions WHERE name = 'vector'") == "1"
+
+
+@host_user_is_distinct
+def test_agent_role_gets_pgvector_in_new_databases(cluster: SimpleNamespace) -> None:
+    """Every database odev creates enables `vector`: the non-superuser role must not be refused it."""
+    if not _vector_available(cluster):
+        pytest.skip("pgvector is not installed on this machine")
+    _psql(cluster, 'CREATE DATABASE "probe_vector"', user=HOST_USER)
+    try:
+        _psql(
+            cluster, "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public", user=HOST_USER, database="probe_vector"
+        )
+        assert _psql(cluster, "SELECT 1 FROM pg_extension WHERE extname = 'vector'", database="probe_vector") == "1"
+    finally:
+        _psql(cluster, 'DROP DATABASE IF EXISTS "probe_vector"')

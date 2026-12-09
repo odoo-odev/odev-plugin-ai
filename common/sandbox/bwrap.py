@@ -5,6 +5,7 @@ flags, env, and secrets injected via FD 3 to keep them out of `ps`), then
 hands off to the configured shell via `bash.run` for raw-TTY support.
 """
 
+import functools
 import os
 import shlex
 import shutil
@@ -67,6 +68,26 @@ def _check_bwrap_support() -> tuple[bool, str]:
         return False, f"Sandbox initialization failed: {stderr or str(e)}"
     else:
         return True, ""
+
+
+@functools.cache
+def _can_disable_userns() -> bool:
+    """Whether this bwrap (0.8+) can stop the sandbox from creating user namespaces of its own.
+
+    Inside one, the agent is root of a new namespace, which opens kernel interfaces (nftables,
+    mounts…) behind many local privilege escalations; nothing it runs needs one (Chrome is
+    started with --no-sandbox).
+    """
+    try:
+        subprocess.run(
+            ["bwrap", "--unshare-user", "--disable-userns", "--ro-bind", "/", "/", "true"],  # noqa: S607 - found on PATH, as in _check_bwrap_support
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return False
+    return True
 
 
 class BwrapSandbox(Sandbox):
@@ -239,12 +260,20 @@ class BwrapSandbox(Sandbox):
                 "--ro-bind-try",
                 "/etc/mime.types",
                 "/etc/mime.types",
+                # Read-only: git on the host runs the commands it names (core.sshCommand…).
+                "--ro-bind-try",
+                str(host_home / ".gitconfig"),
+                str(host_home / ".gitconfig"),
                 "--ro-bind-try",
                 str(host_home / ".npm-global"),
                 str(host_home / ".npm-global"),
                 "--ro-bind-try",
                 str(host_home / ".local/bin"),
                 str(host_home / ".local/bin"),
+                # opencode's own installer puts it here; read-only like the other binaries.
+                "--ro-bind-try",
+                str(host_home / ".opencode/bin"),
+                str(host_home / ".opencode/bin"),
                 # Rust toolchain (rustup), read-only: only the binaries of ~/.cargo, not its
                 # config or credentials. Cargo's own cache is under ~/.cache (see AgentCLI).
                 "--ro-bind-try",
@@ -256,7 +285,7 @@ class BwrapSandbox(Sandbox):
                 "--chdir",
                 cwd,
                 "--unshare-all",
-                "--share-net",
+                *(["--unshare-user", "--disable-userns"] if _can_disable_userns() else []),
                 "--die-with-parent",
                 "--ro-bind-try",
                 str(host_home / ".local/share/claude"),
@@ -343,6 +372,7 @@ class BwrapSandbox(Sandbox):
             ".local/share/fonts",
             ".npm-global",
             ".local/bin",
+            ".opencode/bin",
             ".rustup",
             ".cargo/bin",
             ".local/share/Odoo",
@@ -397,6 +427,13 @@ class BwrapSandbox(Sandbox):
 
         self._prepare_odev_config(spec.playground, host_home)
         self._add_system_binds(cmd, host_home, spec.sandbox_tmp, spec.cwd, spec.odoo_filestore)
+        if spec.net is None:
+            cmd.append("--share-net")
+        else:
+            # A network namespace of its own: the relay in front of the agent, through the
+            # sockets of this folder, is its only way out (see common.netproxy).
+            cmd.extend(["--bind", str(spec.net.shared_dir), str(spec.net.shared_dir)])
+            cmd.extend(["--info-fd", "4"])
 
         # Postgres socket exposure (proxy_dir is created and populated by PostgresSandbox)
         if spec.pg_process is not None:
@@ -453,6 +490,9 @@ class BwrapSandbox(Sandbox):
                 cmd_str = " ".join(shlex.quote(str(x)) for x in cmd[1:])
                 # We use FD 3 for the arguments.
                 full_cmd = f"bwrap --args 3 {cmd_str} 3<{shlex.quote(f.name)}"
+                if spec.net is not None:
+                    # bwrap writes the sandbox's pid there: the proxy reads its listening ports.
+                    full_cmd += f" 4>{shlex.quote(str(spec.net.info_file))}"
                 logger.debug(f"Running sandbox command: {full_cmd}")
 
                 bash.run(full_cmd)
