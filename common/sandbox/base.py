@@ -581,9 +581,10 @@ class Sandbox(OdevFrameworkMixin, ABC):
                     *[bind(host, guest, ro=False, primary=True) for host, guest in effective_sandbox_binds],
                     # Type B — extra dirs provided by the caller (RW, now Primary)
                     *[bind(e, ro=False, primary=True) for e in (extra_bind_dirs or [])],
-                    # Type B — extra dirs provided by the caller (RO, still Primary so the
-                    # agent gets them via --add-dir/trustedDirectories, just can't edit them)
-                    *[bind(e, ro=True, primary=True) for e in (extra_ro_bind_dirs or [])],
+                    # Type A — extra read-only dirs provided by the caller (reference source,
+                    # MCP socket folders...): readable in the sandbox, not a primary workspace
+                    # (not shown under PRIMARY WORKSPACES, not passed via --add-dir or trusted).
+                    *[bind(e, ro=True, primary=False) for e in (extra_ro_bind_dirs or [])],
                     # Type A — odev infrastructure (parents are mounted before children, no dedup)
                     bind(self.odev.path),
                     bind(self.odev.plugins_path),
