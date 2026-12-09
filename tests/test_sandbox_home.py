@@ -104,7 +104,11 @@ def test_without_xdg_config_only_home_is_guarded(tmp_path: Path, monkeypatch: py
 
 
 def _note(cwd: str, binds: list[tuple[Path, Path, bool, bool]], *, temporary: bool, database: str | None = None) -> str:
-    agent = SimpleNamespace(sandbox=SimpleNamespace(home_is_temporary=temporary), _tools_note=AgentCLI._tools_note)
+    agent = SimpleNamespace(
+        sandbox=SimpleNamespace(home_is_temporary=temporary),
+        _tools_note=AgentCLI._tools_note,
+        _worktree_note=AgentCLI._worktree_note,
+    )
     return AgentCLI._environment_note(agent, database, cwd, binds, Path("/home/user"))
 
 
@@ -143,6 +147,13 @@ def test_note_does_not_call_an_unbound_working_directory_kept() -> None:
 
 def test_note_names_the_database() -> None:
     assert "database named 'odoo20'" in _note("/home/user/odev/playground", BINDS, temporary=True, database="odoo20")
+
+
+def test_note_keeps_worktrees_in_the_repository_and_forbids_pruning() -> None:
+    note = _note("/home/user/odev/playground", BINDS, temporary=True)
+    assert "git worktrees under `<repo>/.claude/worktrees/`" in note
+    assert "uncommitted work" in note
+    assert "Never run `git worktree prune` or `git worktree remove`" in note
 
 
 # --- rescue of the temporary home ------------------------------------------------

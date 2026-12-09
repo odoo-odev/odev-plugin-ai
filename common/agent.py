@@ -539,9 +539,20 @@ class AgentCLI(OdevFrameworkMixin):
             )
 
         lines.append(GIT_NOTE)
+        lines.append(self._worktree_note(self.sandbox.home_is_temporary))
         lines.append(self._tools_note())
 
         return "\n".join(lines)
+
+    @staticmethod
+    def _worktree_note(home_is_temporary: bool) -> str:
+        """Tell the agent where to put git worktrees, and not to prune those it cannot see."""
+        lost = ": they are deleted when this session ends, uncommitted work with them" if home_is_temporary else ""
+        return (
+            f"Create git worktrees under `<repo>/.claude/worktrees/`, never in /tmp or your home{lost}. "
+            "Never run `git worktree prune` or `git worktree remove`: the sandbox does not see every "
+            "worktree of the machine."
+        )
 
     def _sandbox_rules(self) -> str:
         """Return the rules of the sandbox, the same for every session: the ``SANDBOX.md`` mounted for one.
@@ -569,6 +580,7 @@ class AgentCLI(OdevFrameworkMixin):
             "it names a copy of the user's database of that name (an empty one if there was none): you can safely "
             "modify it, the user's data is not affected.",
             GIT_NOTE,
+            self._worktree_note(self.sandbox.home_is_temporary),
             "When HTTPS_PROXY is set, only the hosts the user allowed are reachable, through that proxy; a refused "
             "host answers 403 with the reason, ask the user to allow it rather than working around it. A port you "
             "listen on (an Odoo server, say) is then published on the user's 127.0.0.1, on the same port when it "
