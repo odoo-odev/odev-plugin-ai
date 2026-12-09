@@ -92,6 +92,9 @@ DENY_USER_SECRETS_RELATIVE: tuple[str, ...] = (
     "Library/Mail",
     "Library/Messages",
     "Library/Safari",
+    # Git's global config: git on the host runs the commands it names (core.sshCommand…).
+    ".gitconfig",
+    ".config/git",
     *PROTECTED_DESK_DIRS_RELATIVE,
 )
 
@@ -247,7 +250,7 @@ class SeatbeltSandbox(Sandbox):
         Sourced from:
         - the always-RW constants (sandbox tmp scratch, devnodes);
         - the spec's RW binds (workspace + extra_bind_dirs the user passed);
-        - agent state dirs/files (~/.claude, ~/.cache, ~/.gitconfig, …);
+        - agent state dirs/files (~/.claude, ~/.cache, …);
         - the ephemeral postgres socket + data dir, when applicable;
         - any IDE IPC sockets discovered in $TMPDIR.
         """

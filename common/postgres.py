@@ -457,6 +457,8 @@ class PostgresSandbox(OdevFrameworkMixin):
         user = Path.home().name
         logger.info(f"Cloning host database {database!r} into ephemeral cluster...")
         self._create_database(ephemeral_socket_dir, user, database)
+        # Before the restore: the dump's own CREATE EXTENSION would be refused to the agent's role.
+        self._enable_vector(ephemeral_socket_dir, database)
         try:
             p1 = subprocess.Popen(  # noqa: S603 - argv of PostgreSQL binaries, no shell
                 [
@@ -550,6 +552,41 @@ class PostgresSandbox(OdevFrameworkMixin):
         else:
             return True
 
+    def _enable_vector(self, socket_dir: Path, database: str) -> bool:
+        """Enable pgvector in ``database`` as the bootstrap superuser.
+
+        Every database odev creates enables `vector`, which only a superuser may do (it is not a
+        trusted extension), so the agent's NOSUPERUSER role could never create one. Enabled here
+        in `template1`, the template odev copies, it is there in every new database and odev's
+        `CREATE EXTENSION IF NOT EXISTS` has nothing left to do. The role gains no privilege.
+        Without pgvector on the host this fails quietly: odev then says what to install.
+        """
+        try:
+            subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
+                [
+                    self._get_pg_bin("psql"),
+                    "-h",
+                    str(socket_dir),
+                    "-p",
+                    "5432",
+                    "-U",
+                    _BOOTSTRAP_SUPERUSER,
+                    "-d",
+                    database,
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-c",
+                    "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public;",
+                ],
+                check=True,
+                capture_output=True,
+            )
+        except Exception as e:  # noqa: BLE001 - odev reports the missing extension itself
+            logger.debug(f"Could not enable pgvector in {database!r}: {e}")
+            return False
+        else:
+            return True
+
     def _start_ephemeral_postgres(self, socket_dir: Path, data_dir: Path) -> subprocess.Popen | None:
         """Initialize and start an ephemeral PostgreSQL cluster."""
         try:
@@ -621,6 +658,7 @@ class PostgresSandbox(OdevFrameworkMixin):
             # connects as it, is not a superuser. Then create the databases owned by
             # it (psql without -U then connects as this role).
             self._create_app_role(socket_dir, user)
+            self._enable_vector(socket_dir, "template1")
             self._create_database(socket_dir, user, user)
             self._create_database(socket_dir, user, "odev")
 

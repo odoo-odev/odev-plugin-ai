@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 from pathlib import Path
+from typing import ClassVar
 
 from odev.common.logging import logging
 
@@ -50,6 +51,32 @@ def which_agent(name: str) -> str | None:
     return None
 
 
+AGENT_BINARIES: dict[str, tuple[str, str | None]] = {
+    "opencode-cli": ("opencode", ".opencode/bin/opencode"),
+}
+"""The binary of an agent whose odev name is not its command, and where its installer puts it.
+
+opencode's own installer drops it in ``~/.opencode/bin``, on PATH only for the shells whose
+startup file it edits: a launcher (Odesk) started from the desktop does not have it.
+"""
+
+
+def find_agent(cli: str, home: Path | None = None) -> str | None:
+    """Return the absolute path of the binary of the agent odev calls ``cli``, or None.
+
+    :param cli: The agent as odev names it (``--cli``), which may differ from its command.
+    :param home: The home to look for its default install in, the current user's by default.
+    """
+    name, default_install = AGENT_BINARIES.get(cli, (cli, None))
+    if found := which_agent(name):
+        return found
+    if default_install:
+        path = (home or Path.home()) / default_install
+        if path.is_file() and os.access(path, os.X_OK):
+            return str(path)
+    return None
+
+
 class BaseAgentHandler:
     resolves_latest_natively: bool = False
     """Whether the CLI resolves "the latest session" on its own.
@@ -65,10 +92,17 @@ class BaseAgentHandler:
     over its login, and fail when the token lacks the rights the agent needs.
     """
 
+    #: Environment variables this agent's CLI needs inside the sandbox, on top of the common ones.
+    agent_env: ClassVar[dict[str, str]] = {}
+
     #: The flag adding text to the system prompt of this agent, if it has one. The note
     #: on the sandbox goes there when it can: it then reaches a session started without
     #: a prompt, and every resumed one. Otherwise it is prefixed to the prompt.
     system_prompt_flag: str | None = None
+
+    #: The global instructions file of this agent, relative to the home. When it is the shared
+    #: ``AGENTS.md``, the agent learns about the sandbox from the ``SANDBOX.md`` it imports.
+    instructions_file: str | None = None
 
     def __init__(self, cli, host_home, odev):
         self.cli = cli

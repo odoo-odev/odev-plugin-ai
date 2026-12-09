@@ -4,6 +4,7 @@ from odev.common.logging import logging
 
 from odev.plugins.odev_plugin_ai.common.mcp import McpSetup, is_remote, write_json
 
+from .base import find_agent
 from .claude import ClaudeHandler
 
 
@@ -11,6 +12,10 @@ logger = logging.getLogger(__name__)
 
 
 class OpenCodeHandler(ClaudeHandler):
+    resolves_latest_natively = True
+    """``--continue`` resumes opencode's last session: its sessions are not where Claude keeps its own."""
+    instructions_file = ".config/opencode/AGENTS.md"
+
     def get_config_dirs(self):
         # ~/.config/opencode holds the global skills directory of OpenCode
         return [*super().get_config_dirs(), ".config/opencode"]
@@ -28,10 +33,8 @@ class OpenCodeHandler(ClaudeHandler):
 
     def update_command(self):
         # OpenCode is not Claude Code: its own binary, and `upgrade` rather than `update`.
-        opencode_bin = self.host_home / ".opencode/bin/opencode"
-        if not opencode_bin.exists():
-            return None
-        return [str(opencode_bin), "upgrade"]
+        binary = find_agent(self.cli, self.host_home)
+        return [binary, "upgrade"] if binary else None
 
     @staticmethod
     def mcp_config(servers: dict) -> dict:
@@ -58,17 +61,24 @@ class OpenCodeHandler(ClaudeHandler):
         return McpSetup(env={"OPENCODE_CONFIG": str(path)})
 
     def get_command(self, prompt, resume, all_candidate_paths, model, headless, yolo, mcp_server_names=()):  # noqa: PLR0913 - signature set by BaseAgentHandler
-        opencode_bin = self.host_home / ".opencode/bin/opencode"
-        if not opencode_bin.exists():
-            logger.error(f"opencode binary not found at {opencode_bin}")
+        binary = find_agent(self.cli, self.host_home)
+        if not binary:
+            logger.error("The opencode program was not found: install it, then start again.")
             return []
-        cmd = [str(opencode_bin), "run"]
-        if prompt:
-            cmd.append(prompt)
-        if resume:
+        # `run` answers one prompt and exits: only for headless runs. A session the user
+        # works in is opencode's own interface, the prompt given as its first message.
+        # The extra folders need no flag: opencode has none, they are mounted in the sandbox.
+        if headless:
+            cmd = [binary, "run", *([prompt] if prompt else [])]
+        else:
+            cmd = [binary, *(["--prompt", prompt] if prompt else [])]
+        if resume == "latest":
+            cmd.append("--continue")
+        elif resume:
             cmd.extend(["--session", resume])
+        if yolo:
+            # Approves what opencode's own permissions do not deny; without -y they apply as set.
+            cmd.append("--auto")
         if model and model != "auto":
             cmd.extend(["-m", model])
-        for path in self._guest_paths(all_candidate_paths):
-            cmd.extend(["--add-dir", path])
         return cmd

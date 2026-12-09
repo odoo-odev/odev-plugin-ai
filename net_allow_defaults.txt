@@ -1,0 +1,24 @@
+# Hosts every profile reaches without asking, unless `ai.net_allow` says otherwise: one per line,
+# `*.` for a whole domain. Odesk reads this file too, to show the defaults and restore missing ones.
+anthropic.com
+*.anthropic.com
+claude.ai
+*.claude.ai
+claude.com
+*.claude.com
+# Claude Code's error logs: the conversation itself already goes to Anthropic.
+http-intake.logs.us5.datadoghq.com
+github.com
+*.github.com
+*.githubusercontent.com
+githubcopilot.com
+*.githubcopilot.com
+*.googleapis.com
+*.gstatic.com
+*.googleusercontent.com
+pypi.org
+files.pythonhosted.org
+registry.npmjs.org
+crates.io
+index.crates.io
+static.crates.io

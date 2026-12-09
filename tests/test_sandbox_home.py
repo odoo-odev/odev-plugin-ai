@@ -104,7 +104,11 @@ def test_without_xdg_config_only_home_is_guarded(tmp_path: Path, monkeypatch: py
 
 
 def _note(cwd: str, binds: list[tuple[Path, Path, bool, bool]], *, temporary: bool, database: str | None = None) -> str:
-    agent = SimpleNamespace(sandbox=SimpleNamespace(home_is_temporary=temporary), _tools_note=AgentCLI._tools_note)
+    agent = SimpleNamespace(
+        sandbox=SimpleNamespace(home_is_temporary=temporary),
+        _tools_note=AgentCLI._tools_note,
+        _worktree_note=AgentCLI._worktree_note,
+    )
     return AgentCLI._environment_note(agent, database, cwd, binds, Path("/home/user"))
 
 
