@@ -61,7 +61,9 @@ _EPHEMERAL_PG_OPTIONS = (
     "max_wal_size=4GB",
 )
 
-# Cap parallel pg_dump / pg_restore workers so we saturate CPU/IO without exhausting max_connections.
+# Ceiling on parallel pg_dump / pg_restore workers, the CPU count deciding below it. Each
+# pg_dump worker holds a connection on the host server, shared with the user's Odoo
+# instances, and beyond ~8 workers an Odoo restore is bound by its few largest tables.
 _MAX_CLONE_JOBS = 8
 
 
@@ -456,8 +458,13 @@ class PostgresSandbox(OdevFrameworkMixin):
 
     @staticmethod
     def _parallel_jobs() -> int:
-        """Number of parallel workers for `pg_dump` / `pg_restore`."""
-        return max(1, min(os.cpu_count() or 1, _MAX_CLONE_JOBS))
+        """Number of parallel workers for `pg_dump` / `pg_restore`.
+
+        Counts the CPUs this process may use (cgroup / affinity limits included on
+        Python 3.13+), capped by `_MAX_CLONE_JOBS`. `cpu_count()` may return None.
+        """
+        cpus = getattr(os, "process_cpu_count", os.cpu_count)() or 1
+        return min(cpus, _MAX_CLONE_JOBS)
 
     def _clone_host_database(self, database: str, host_socket_dir: Path, ephemeral_socket_dir: Path) -> bool:
         """Clone a host database into the ephemeral cluster.
