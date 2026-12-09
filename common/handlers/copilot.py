@@ -16,6 +16,7 @@ SAVED_LOGIN_SETTING = "storeTokenPlaintext"
 
 
 class CopilotHandler(BaseAgentHandler):
+    instructions_file = ".copilot/copilot-instructions.md"
     # Copilot CLI prefers GH_TOKEN over its own login, and neither the fine-grained token nor the
     # proxy's placeholder can sign it in. `gh` gets the placeholder from a config of its own (see
     # `NetSession.env`): ~/.config/gh is not mounted, the token `gh` keeps there would be readable.

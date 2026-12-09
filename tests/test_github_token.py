@@ -198,7 +198,7 @@ def test_the_proxy_stops_when_the_launch_fails_before_the_agent(
         _resolve_resume=lambda resume, cwd: None,
         _start_net_session=lambda cwd: net,
         _end_net_session=ended.append,
-        _environment_note=interrupted,
+        _hand_environment_note=interrupted,
     )
 
     with pytest.raises(KeyboardInterrupt):

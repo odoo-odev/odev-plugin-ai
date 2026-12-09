@@ -42,6 +42,7 @@ DEFAULT_PERMISSION_MODE = "acceptEdits"
 
 class ClaudeHandler(BaseAgentHandler):
     system_prompt_flag = "--append-system-prompt"
+    instructions_file = ".claude/CLAUDE.md"
     # The folders the user opened next to the main one come in through --add-dir, whose
     # CLAUDE.md Claude Code skips unless told otherwise: the rules of such a repository
     # would then hold only when the session happens to start in it.
