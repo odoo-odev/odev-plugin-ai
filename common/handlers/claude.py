@@ -218,7 +218,7 @@ class ClaudeHandler(BaseAgentHandler):
             # not turn into a permission prompt per tool.
             allowed_tools.extend(f"mcp__{server}" for server in mcp_server_names)
             cmd.extend(["--allowedTools", ",".join(allowed_tools)])
-            if not self.user_sets_permission_mode():
+            if not self._has_user_permission_mode():
                 cmd.extend(["--permission-mode", DEFAULT_PERMISSION_MODE])
         if model and model != "auto":
             cmd.extend(["--model", model])
@@ -226,7 +226,7 @@ class ClaudeHandler(BaseAgentHandler):
             cmd.extend(["--add-dir", path])
         return cmd
 
-    def user_sets_permission_mode(self) -> bool:
+    def _has_user_permission_mode(self) -> bool:
         """Whether the user's ``~/.claude/settings.json`` names a ``permissions.defaultMode``.
 
         Then Claude Code starts as its own settings say, as it does outside odev; else odev
