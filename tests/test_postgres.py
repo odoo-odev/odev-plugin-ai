@@ -57,6 +57,23 @@ def test_spares_young_dir(scan_root: Path):
     assert young.is_dir()
 
 
+def test_a_planted_pid_file_kills_nothing(scan_root: Path):
+    """The sandbox's $HOME and /tmp are `odev-ai-*` dirs too: a pid the agent wrote there is never signalled."""
+    bystander = subprocess.Popen(["sleep", "60"], start_new_session=True)  # noqa: S607 - a harmless process
+    try:
+        for name in ("odev-ai-tmp-claude-x", "odev-ai-pgdata-x"):
+            planted = _old_dir(scan_root, name)
+            (planted / "postmaster.pid").write_text(f"{bystander.pid}\n")
+            past = time.time() - _ORPHAN_MIN_AGE_SECONDS - 60
+            os.utime(planted, (past, past))
+        PostgresSandbox.cleanup_orphans()
+        assert bystander.poll() is None
+        assert not list(scan_root.iterdir())
+    finally:
+        bystander.kill()
+        bystander.wait()
+
+
 class _Host(PostgresSandbox):
     """A sandbox whose host PostgreSQL is faked, to see what `keep_database` does to it."""
 

@@ -152,12 +152,36 @@ class PostgresSandbox(OdevFrameworkMixin):
         return False
 
     @staticmethod
+    def _is_postgres(pid: int) -> bool:
+        """Return whether process `pid` is a postgres server, the only kind `_reap_orphan_dir` may kill."""
+        comm = Path(f"/proc/{pid}/comm")
+        try:
+            name = comm.read_text().strip() if comm.exists() else ""
+            if not name:
+                name = subprocess.run(  # noqa: S603 - fixed system binary, numeric pid
+                    ["ps", "-p", str(pid), "-o", "comm="],  # noqa: S607 - ps is on every PATH
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).stdout.strip()
+        except OSError:
+            return False
+        return Path(name).name in ("postgres", "postmaster")
+
+    @staticmethod
     def _reap_orphan_dir(orphan: Path) -> None:
-        """Kill the postgres process group anchored in `orphan` and rm the dir."""
+        """Kill the postgres process group anchored in `orphan` and rm the dir.
+
+        Only a data dir (`odev-ai-pgdata-*`) holds a `postmaster.pid` worth reading: the other
+        `odev-ai-*` dirs are the sandbox's own $HOME and /tmp, where the agent may leave one naming
+        any process. Even there, the pid must still be a postgres server's.
+        """
         pid_file = orphan / "postmaster.pid"
-        if pid_file.exists():
+        if orphan.name.startswith(f"{_ORPHAN_DIR_PREFIX}pgdata-") and pid_file.exists():
             try:
                 pid = int(pid_file.read_text().splitlines()[0].strip())
+                if pid <= 1 or not PostgresSandbox._is_postgres(pid):
+                    raise ValueError(f"pid {pid} is not a postgres server")
                 # postgres normally heads its own process group via -k.
                 # SIGTERM the group; SIGKILL on timeout.
                 with contextlib.suppress(ProcessLookupError, PermissionError):
