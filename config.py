@@ -148,6 +148,21 @@ class AiSection(Section):
         self.set("net_filter", value)
 
     @property
+    def display(self) -> str:
+        """Whether the Linux sandbox reaches the user's display, Wayland or X11 ('on' or 'off').
+
+        Off unless set: a program reaching the display reads and writes the clipboard, sees the
+        screen and types into the user's windows. Browsers run headless without it.
+        """
+        return self.get("display", "off")
+
+    @display.setter
+    def display(self, value: str):
+        if value not in ("on", "off"):
+            raise ValueError(f"'ai.display' must be 'on' or 'off', got {value!r}")
+        self.set("display", value)
+
+    @property
     def net_allow(self) -> str:
         """Hosts every profile reaches without asking, comma-separated (`*.odoo.com` allowed)."""
         return self.get("net_allow", ",".join(DEFAULT_NET_ALLOW))

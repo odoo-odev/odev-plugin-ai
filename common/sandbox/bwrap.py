@@ -23,6 +23,8 @@ from .base import (
     Sandbox,
     collect_git_protection_binds,
     collect_protected_config_masks,
+    seed_pre_commit_home,
+    shielded_pre_commit_cache,
 )
 
 
@@ -71,6 +73,32 @@ def _check_bwrap_support() -> tuple[bool, str]:
 
 
 @functools.cache
+def _can_overlay(directory: Path) -> bool:
+    """Whether bwrap can lay a throwaway overlay on `directory` (bwrap 0.10+, a recent kernel)."""
+    try:
+        subprocess.run(
+            [  # noqa: S607 - found on PATH, as in _check_bwrap_support
+                "bwrap",
+                "--unshare-user",
+                "--ro-bind",
+                "/",
+                "/",
+                "--overlay-src",
+                str(directory),
+                "--tmp-overlay",
+                str(directory),
+                "true",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return False
+    return True
+
+
+@functools.cache
 def _can_disable_userns() -> bool:
     """Whether this bwrap (0.8+) can stop the sandbox from creating user namespaces of its own.
 
@@ -103,20 +131,19 @@ class BwrapSandbox(Sandbox):
     # --- profile / argv builders --------------------------------------------
 
     def _add_runtime_binds(self, cmd: list[str]) -> None:
-        """Bind only necessary runtime sockets (IDE IPC, Display servers) to the sandbox."""
+        """Bind the runtime folder, and the display's sockets when `ai.display` is on."""
         uid = os.getuid()
         runtime_dir = Path(f"/run/user/{uid}")
         host_home = Path.home().resolve()
         if runtime_dir.exists():
             cmd.extend(["--dir", str(runtime_dir)])
-            for socket in runtime_dir.glob("vscode-*.sock"):
-                cmd.extend(["--bind-try", str(socket), str(socket)])
-            for socket in runtime_dir.glob("antigravity-*.sock"):
-                cmd.extend(["--bind-try", str(socket), str(socket)])
-            for socket in runtime_dir.glob("cursor-*.sock"):
-                cmd.extend(["--bind-try", str(socket), str(socket)])
-
-            # Bind Wayland display socket if available
+        # No editor's sockets (VS Code, Cursor...): they drive the editor running on the host,
+        # which opens, installs and runs what it is told, outside the sandbox. Nor, unless
+        # `ai.display` asks for it, the display: a program reaching it reads and writes the
+        # clipboard, sees the screen and types into the user's windows. Browsers run headless.
+        if not self._display_allowed():
+            return
+        if runtime_dir.exists():
             wayland_display = os.environ.get("WAYLAND_DISPLAY")
             # A socket name only: a path (`../bus`, `/run/user/1000/gnupg/...`) would bind another
             # of the user's sockets, the D-Bus session or odev's own approval socket among them.
@@ -143,6 +170,28 @@ class BwrapSandbox(Sandbox):
                     cmd.extend(["--dir", str(parent_dir)])
                     cmd.extend(["--ro-bind-try", str(xauth_path), str(xauth_path)])
                     cmd.extend(["--setenv", "XAUTHORITY", str(xauth_path)])
+
+    def _display_allowed(self) -> bool:
+        """Whether `ai.display` lets the sandbox reach the user's display (off unless set)."""
+        return self.odev is not None and self.odev.config.ai.display == "on"
+
+    @staticmethod
+    def _shield_pre_commit_cache(cmd: list[str], writable: list[Path], host_home: Path, sandbox_tmp: Path) -> None:
+        """Give the sandbox a throwaway copy of the host's pre-commit cache (see `pre_commit_cache`).
+
+        An overlay on a memory-backed layer: the sandbox sees every environment already
+        installed and adds or changes what it wants, gone when it ends. Without overlays (an
+        older bwrap), the cache is read-only and pre-commit installs into the guest's /tmp.
+        """
+        cache = shielded_pre_commit_cache(host_home, writable)
+        if cache is None:
+            return
+        if _can_overlay(cache):
+            cmd.extend(["--overlay-src", str(cache), "--tmp-overlay", str(cache)])
+            return
+        seed_pre_commit_home(cache, sandbox_tmp / "pre-commit")
+        guest_home = "/tmp/pre-commit"  # noqa: S108 - sandbox_tmp, as the guest sees it
+        cmd.extend(["--ro-bind", str(cache), str(cache), "--setenv", "PRE_COMMIT_HOME", guest_home])
 
     def _add_system_binds(
         self, cmd: list[str], host_home: Path, sandbox_tmp: Path, cwd: str, odoo_filestore: Path | None = None
@@ -249,7 +298,7 @@ class BwrapSandbox(Sandbox):
                 "/tmp",  # noqa: S108 - the guest's /tmp, bound from sandbox_tmp
             ]
         )
-        if "DISPLAY" in os.environ:
+        if "DISPLAY" in os.environ and self._display_allowed():
             cmd.extend(["--bind-try", "/tmp/.X11-unix", "/tmp/.X11-unix"])  # noqa: S108 - the X socket, as the host has it
         cmd.extend(
             [
@@ -312,6 +361,7 @@ class BwrapSandbox(Sandbox):
         final_binds: list[tuple[Path, Path, bool, bool]],
         host_home: Path,
         playground: Path,
+        sandbox_tmp: Path,
     ) -> None:
         """Apply all final agent-specific and workspace bindings."""
 
@@ -331,6 +381,7 @@ class BwrapSandbox(Sandbox):
         for d in agent_dirs:
             ensure_dst(d, is_dir=True)
             cmd.extend(["--bind-try", str(d), str(d)])
+        self._shield_pre_commit_cache(cmd, agent_dirs, host_home, sandbox_tmp)
         for f in agent_files:
             if f.exists():
                 ensure_dst(f, is_dir=False)
@@ -441,7 +492,9 @@ class BwrapSandbox(Sandbox):
         if spec.pg_process is not None:
             self._add_postgres_socket_binds(cmd, spec.proxy_dir)
 
-        self._apply_final_bindings(cmd, spec.agent_dirs, spec.agent_files, spec.final_binds, host_home, spec.playground)
+        self._apply_final_bindings(
+            cmd, spec.agent_dirs, spec.agent_files, spec.final_binds, host_home, spec.playground, spec.sandbox_tmp
+        )
         self._prepare_agent_config(
             spec.playground,
             # The working folders only (read-write, primary): trusting a folder also turns on

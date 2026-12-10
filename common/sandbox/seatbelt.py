@@ -36,6 +36,8 @@ from .base import (
     ExecutionSpec,
     Sandbox,
     collect_git_protection_binds,
+    seed_pre_commit_home,
+    shielded_pre_commit_cache,
 )
 
 
@@ -216,31 +218,6 @@ class SeatbeltSandbox(Sandbox):
         wrapper.chmod(0o755)
         return wrapper
 
-    def _discover_ide_sockets(self) -> list[Path]:
-        """Find IDE IPC sockets on macOS (Cursor, VS Code, Antigravity)."""
-        sockets: list[Path] = []
-        candidates = []
-
-        tmpdir = os.environ.get("TMPDIR")
-        if tmpdir:
-            candidates.append(Path(tmpdir))
-        candidates.append(Path("/tmp"))  # noqa: S108 - searched for editor sockets, not written to
-        candidates.append(Path("/private/tmp"))
-
-        seen: set[Path] = set()
-        for d in candidates:
-            try:
-                resolved = d.resolve()
-            except OSError:
-                continue
-            if resolved in seen or not resolved.exists():
-                continue
-            seen.add(resolved)
-            for pattern in ("vscode-*.sock", "cursor-*.sock", "antigravity-*.sock", "*-ipc-*.sock"):
-                with contextlib.suppress(OSError):
-                    sockets.extend(resolved.glob(pattern))
-        return sockets
-
     def _collect_rw_paths(
         self,
         spec: ExecutionSpec,
@@ -252,7 +229,6 @@ class SeatbeltSandbox(Sandbox):
         - the spec's RW binds (workspace + extra_bind_dirs the user passed);
         - agent state dirs/files (~/.claude, ~/.cache, …);
         - the ephemeral postgres socket + data dir, when applicable;
-        - any IDE IPC sockets discovered in $TMPDIR.
         """
         rw_raw: list[str | Path] = [
             spec.sandbox_tmp,
@@ -272,8 +248,6 @@ class SeatbeltSandbox(Sandbox):
             # The socket's folder only: the data dir holds the cluster's configuration (pg_hba.conf,
             # archive_command...), which the postgres running on the host would obey.
             rw_raw.append(spec.proxy_dir)
-
-        rw_literals.extend(self._discover_ide_sockets())
 
         return _expand_paths(rw_raw), _expand_paths(rw_literals)
 
@@ -316,6 +290,9 @@ class SeatbeltSandbox(Sandbox):
         lines.append(";; (after the allows: the last matching rule wins, so a writable parent")
         lines.append(";; folder, the home or ~/.config, can never lift them)")
         lines.extend(f"(deny file-write* (subpath {_sbpl_quote(p)}))" for p in deny_secrets)
+        if pre_commit := shielded_pre_commit_cache(host_home, spec.agent_dirs):
+            # Its hook environments run on the host at the next commit: the agent uses a copy.
+            lines.extend(f"(deny file-write* (subpath {_sbpl_quote(p)}))" for p in _expand_paths([pre_commit]))
 
         git_ro_binds = [(src, dst) for src, dst, ro in collect_git_protection_binds(spec.final_binds) if ro]
         if git_ro_binds:
@@ -404,6 +381,10 @@ class SeatbeltSandbox(Sandbox):
         # Postgres ephemeral cluster: tell client tools where the socket lives
         if spec.pg_process is not None:
             env["PGHOST"] = str(spec.proxy_dir)
+
+        if pre_commit := shielded_pre_commit_cache(host_home, spec.agent_dirs):
+            # Read-only below (see `_build_profile`): a throwaway cache of its own, in sandbox_tmp.
+            env["PRE_COMMIT_HOME"] = str(seed_pre_commit_home(pre_commit, spec.sandbox_tmp / "pre-commit"))
 
         self._prepare_odev_config(spec.playground, host_home)
         self._prepare_agent_config(
