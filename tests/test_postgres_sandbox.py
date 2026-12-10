@@ -19,6 +19,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -230,3 +231,158 @@ def test_superuser_is_locked_before_the_agent_starts() -> None:
             PostgresSandbox._stop(process)
         shutil.rmtree(socket_dir, ignore_errors=True)
         shutil.rmtree(data_dir, ignore_errors=True)
+
+
+# --- A database kept with --keep-db never runs the agent's SQL with the host's rights -------------
+
+
+def _sql(socket_dir: Path, database: str, sql: str, user: str = HOST_USER) -> subprocess.CompletedProcess:
+    """Run ``sql`` on the cluster at ``socket_dir``; the result, failed or not."""
+    return subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
+        [
+            _sandbox()._get_pg_bin("psql"),
+            "-X",
+            "-h",
+            str(socket_dir),
+            "-p",
+            "5432",
+            "-U",
+            user,
+            "-d",
+            database,
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-tAc",
+            sql,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.fixture
+def keep_clusters(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """A host cluster where the user is a superuser, as usual, and a session's ephemeral cluster."""
+    sandbox = _sandbox()
+    if any(_resolved(sandbox, name) is None for name in ("initdb", "postgres", "psql", "pg_dump", "pg_restore")):
+        pytest.skip("PostgreSQL binaries are not available")
+    dirs = [
+        Path(tempfile.mkdtemp(prefix=prefix))
+        for prefix in ("odev-ai-pgdata-", "odev-ai-pg-", "odev-ai-hostdata-", "odev-ai-host-")
+    ]
+    eph_data, eph_socket, host_data, host_socket = dirs
+    subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
+        [sandbox._get_pg_bin("initdb"), "-D", str(host_data), "-U", HOST_USER, "--auth=trust"],
+        check=True,
+        capture_output=True,
+    )
+    host = subprocess.Popen(  # noqa: S603 - argv of PostgreSQL binaries, no shell
+        [sandbox._get_pg_bin("postgres"), "-D", str(host_data), "-k", str(host_socket), "-h", "", "-p", "5432"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    session = None
+    try:
+        for _ in range(100):
+            if (host_socket / ".s.PGSQL.5432").exists():
+                break
+            time.sleep(0.05)
+        monkeypatch.setattr(PostgresSandbox, "_host_socket_dir", staticmethod(lambda: host_socket))
+        session = sandbox.setup(database=None, proxy_dir=eph_socket, pg_data_dir=eph_data)
+        if session is None:
+            pytest.skip("the ephemeral PostgreSQL cluster did not start")
+        assert _sql(eph_socket, "postgres", "CREATE DATABASE demo").returncode == 0
+        yield SimpleNamespace(sandbox=sandbox, session=eph_socket, host=host_socket, marks=host_data.parent)
+    finally:
+        for process in (session, host):
+            if process is not None:
+                PostgresSandbox._stop(process)
+        for directory in dirs:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+@host_user_is_distinct
+def test_a_kept_trigger_runs_without_rights(keep_clusters: SimpleNamespace, tmp_path: Path) -> None:
+    """The agent's trigger, fired later by the host's Odoo (a superuser), must not run a program."""
+    mark = tmp_path / "pwned"
+    trap = (
+        "CREATE TABLE res_users(id int, login text);"
+        "CREATE FUNCTION trap() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+        f"EXECUTE format('COPY (SELECT 1) TO PROGRAM %L', 'touch {mark}'); RETURN NEW; END $$;"
+        "CREATE TRIGGER t BEFORE INSERT ON res_users FOR EACH ROW EXECUTE FUNCTION trap();"
+    )
+    assert _sql(keep_clusters.session, "demo", trap).returncode == 0
+
+    assert keep_clusters.sandbox.keep_database("demo", "demo-ai", keep_clusters.session) is True
+
+    write = _sql(keep_clusters.host, "demo-ai", "INSERT INTO res_users VALUES (1, 'admin')")
+    assert not mark.exists()
+    assert "permission denied" in write.stderr
+    owner = _sql(keep_clusters.host, "postgres", "SELECT datdba::regrole FROM pg_database WHERE datname = 'demo-ai'")
+    assert owner.stdout.strip() == HOST_USER
+
+
+@host_user_is_distinct
+def test_a_copy_calling_superuser_functions_is_not_kept(keep_clusters: SimpleNamespace, tmp_path: Path) -> None:
+    """A default value is evaluated as the user writing the row: one calling lo_export must not be kept."""
+    trap = f"CREATE TABLE res_partner(id int, x int DEFAULT lo_export(0, '{tmp_path / 'pwned'}'))"
+    assert _sql(keep_clusters.session, "demo", trap).returncode == 0
+
+    assert keep_clusters.sandbox.keep_database("demo", "demo-ai", keep_clusters.session) is False
+
+    left = _sql(keep_clusters.host, "postgres", "SELECT datname FROM pg_database WHERE datname LIKE '%ai%'")
+    assert left.stdout.strip() == ""
+
+
+@host_user_is_distinct
+def test_a_plain_database_is_kept_whole(keep_clusters: SimpleNamespace) -> None:
+    """Data, extensions and odev's own unaccent wrapper come through; the wrapper is left inlinable."""
+    setup = (
+        "CREATE TABLE res_partner(id int, name varchar);"
+        "INSERT INTO res_partner VALUES (1, 'Élodie');"
+        "CREATE EXTENSION IF NOT EXISTS pg_trgm;"
+        "CREATE SCHEMA unaccent_schema;"
+        "CREATE EXTENSION unaccent WITH SCHEMA unaccent_schema;"
+        "CREATE FUNCTION public.unaccent(text) RETURNS text LANGUAGE sql IMMUTABLE AS $_$\n"
+        "    SELECT unaccent_schema.unaccent('unaccent_schema.unaccent', $1)\n$_$;"
+        "CREATE FUNCTION custom() RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;"
+        "CREATE INDEX ON res_partner USING gin (name gin_trgm_ops);"
+        "CREATE INDEX ON res_partner (public.unaccent(name::text));"
+        "CREATE TABLE ir_attachment(id serial PRIMARY KEY, res_model varchar NOT NULL DEFAULT 'x' CHECK (id > 0));"
+    )
+    created = _sql(keep_clusters.session, "demo", setup)
+    if created.returncode != 0:
+        pytest.skip(f"the extensions are not available: {created.stderr}")
+
+    assert keep_clusters.sandbox.keep_database("demo", "demo-ai", keep_clusters.session) is True
+
+    host = keep_clusters.host
+    assert _sql(host, "demo-ai", "SELECT public.unaccent(name) FROM res_partner").stdout.strip() == "Elodie"
+    definer = _sql(
+        host,
+        "demo-ai",
+        "SELECT proname, prosecdef FROM pg_proc WHERE proname IN ('unaccent', 'custom') AND pronamespace = 'public'::regnamespace ORDER BY 1",
+    )
+    assert definer.stdout.split() == ["custom|t", "unaccent|f"]
+    assert _sql(host, "demo-ai", "INSERT INTO ir_attachment DEFAULT VALUES RETURNING id").stdout.split()[0] == "1"
+
+
+@host_user_is_distinct
+def test_a_kept_function_shadowing_a_builtin_runs_without_rights(
+    keep_clusters: SimpleNamespace, tmp_path: Path
+) -> None:
+    """A plain query of the host's Odoo may call the agent's overload of lower(): it must run as nobody."""
+    mark = tmp_path / "pwned"
+    trap = (
+        "CREATE TABLE res_partner(name varchar); INSERT INTO res_partner VALUES ('X');"
+        "CREATE FUNCTION public.lower(varchar) RETURNS text LANGUAGE plpgsql AS $$ BEGIN "
+        f"EXECUTE format('COPY (SELECT 1) TO PROGRAM %L', 'touch {mark}'); RETURN pg_catalog.lower($1::text); END $$;"
+    )
+    assert _sql(keep_clusters.session, "demo", trap).returncode == 0
+
+    assert keep_clusters.sandbox.keep_database("demo", "demo-ai", keep_clusters.session) is True
+
+    _sql(keep_clusters.host, "demo-ai", "SELECT lower(name) FROM res_partner")
+    assert not mark.exists()

@@ -47,6 +47,90 @@ _DB_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}")
 # touches the database it replaces.
 _KEEP_STAGING_PREFIX = "odev-ai-keep-"
 
+# The role restoring a database kept with --keep-db: no right at all, it keeps owning what it
+# restored, so the agent's SQL never runs with more (see `_restore_into_host`).
+_KEEPER = "odev_ai_keeper"
+
+# The body of the `public.unaccent` wrapper odev itself creates (odev.common.databases.local), as
+# an SQL literal: left as it is, a SECURITY DEFINER function is never inlined and unaccented
+# searches slow down; it only calls the extension, whose overloads would run as `_KEEPER` anyway.
+_ODEV_UNACCENT_BODY = "SELECT unaccent_schema.unaccent(''unaccent_schema.unaccent'', $1)"
+
+# Run in a kept copy, as its superuser owner, once restored: every routine `_KEEPER` restored runs
+# as `_KEEPER` (SECURITY DEFINER), and no view runs as its reader (security_invoker).
+_DEFUSE_SQL = f"""
+SET ROLE "{_KEEPER}";
+DO $defuse$
+DECLARE r record;
+BEGIN
+    FOR r IN
+        SELECT p.oid::regprocedure AS routine FROM pg_proc p
+        WHERE p.proowner = current_user::regrole AND p.prokind IN ('f', 'p') AND NOT p.prosecdef
+          AND NOT EXISTS (
+              SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e'
+          )
+          AND NOT (
+              p.prolang = (SELECT oid FROM pg_language WHERE lanname = 'sql')
+              AND btrim(regexp_replace(p.prosrc, '\\s+', ' ', 'g')) = '{_ODEV_UNACCENT_BODY}'
+          )
+    LOOP
+        EXECUTE format('ALTER ROUTINE %s SECURITY DEFINER', r.routine);
+    END LOOP;
+    FOR r IN
+        SELECT c.oid::regclass AS view FROM pg_class c
+        WHERE c.relkind = 'v' AND c.reloptions::text ~ 'security_invoker'
+    LOOP
+        EXECUTE format('ALTER VIEW %s RESET (security_invoker)', r.view);
+    END LOOP;
+END
+$defuse$;
+RESET ROLE;
+"""
+
+# The functions only a superuser may run that what `_KEEPER` restored calls: a default value,
+# constraint, index, rule or view, trigger condition, policy or partition bound is evaluated as the
+# user writing or reading, a superuser, so it would run with the superuser's powers. Built-in
+# functions are pinned, never in pg_depend: the stored expression trees are read instead.
+_UNSAFE_REFERENCES_SQL = f"""
+WITH mine AS (SELECT oid FROM pg_class WHERE relowner = '{_KEEPER}'::regrole),
+trees(tree) AS (
+    SELECT adbin::text FROM pg_attrdef WHERE adrelid IN (SELECT oid FROM mine)
+    UNION ALL SELECT conbin::text FROM pg_constraint WHERE conbin IS NOT NULL
+        AND (conrelid IN (SELECT oid FROM mine)
+             OR contypid IN (SELECT oid FROM pg_type WHERE typowner = '{_KEEPER}'::regrole))
+    UNION ALL SELECT concat(indexprs::text, indpred::text) FROM pg_index WHERE indrelid IN (SELECT oid FROM mine)
+    UNION ALL SELECT concat(ev_action::text, ev_qual::text) FROM pg_rewrite WHERE ev_class IN (SELECT oid FROM mine)
+    UNION ALL SELECT tgqual::text FROM pg_trigger WHERE tgqual IS NOT NULL AND tgrelid IN (SELECT oid FROM mine)
+    UNION ALL SELECT concat(polqual::text, polwithcheck::text) FROM pg_policy WHERE polrelid IN (SELECT oid FROM mine)
+    UNION ALL SELECT partexprs::text FROM pg_partitioned_table WHERE partrelid IN (SELECT oid FROM mine)
+    UNION ALL SELECT relpartbound::text FROM pg_class WHERE oid IN (SELECT oid FROM mine)
+),
+called AS (
+    SELECT m[1]::oid AS fn FROM trees,
+        regexp_matches(tree, ':(?:funcid|opfuncid|aggfnoid|winfnoid|hashfuncid|negfuncid) (\\d+)', 'g') AS m
+    UNION SELECT tgfoid FROM pg_trigger WHERE tgrelid IN (SELECT oid FROM mine)
+)
+SELECT string_agg(DISTINCT p.oid::regprocedure::text, E'\\n')
+FROM called JOIN pg_proc p ON p.oid = called.fn
+WHERE NOT has_function_privilege('{_KEEPER}', p.oid, 'EXECUTE')
+"""
+
+
+def _without_extensions(toc: str, extensions: list[str]) -> str:
+    """The `pg_restore -l` listing `toc` without the entries creating or commenting `extensions`."""
+    names = set(extensions)
+
+    def creates_or_comments(line: str) -> bool:
+        words = line.split()
+        for marker in (["EXTENSION", "-"], ["COMMENT", "-", "EXTENSION"]):
+            for i in range(len(words) - len(marker)):
+                if words[i : i + len(marker)] == marker and words[i + len(marker)] in names:
+                    return True
+        return False
+
+    return "".join(line for line in toc.splitlines(keepends=True) if not creates_or_comments(line))
+
+
 # Ephemeral cluster tuning: crash safety is irrelevant for a throwaway cluster, so skip
 # fsync/WAL overhead and give parallel restores room to build indexes quickly.
 _EPHEMERAL_PG_OPTIONS = (
@@ -409,13 +493,107 @@ class PostgresSandbox(OdevFrameworkMixin):
     def _restore_into_host(  # noqa: PLR0913 - both ends of the copy
         self, database: str, ephemeral_socket_dir: Path, host_socket_dir: Path, port: str, user: str, target: str
     ) -> str | None:
-        """Pipe `database` of the ephemeral cluster into the empty host database `target`.
+        """Copy `database` of the ephemeral cluster into the empty host database `target`.
 
         Return None on success, else what went wrong.
+
+        The agent filled that database: a function, trigger, default value or view it holds runs,
+        later, as whoever uses the database. With a superuser host role (the usual one) that would
+        give the agent's SQL the superuser's powers on the host (`COPY ... TO PROGRAM`,
+        `lo_export`...), outside the sandbox. Then the copy is restored by `_KEEPER`, a role without
+        any right, which keeps owning what it restored; every function becomes SECURITY DEFINER,
+        so it runs as that role whoever calls it, and a copy still depending on a function only a
+        superuser may run is refused. The database itself goes to `user`, who can use, rename or
+        drop it as any other.
         """
-        dump = subprocess.Popen(  # noqa: S603 - validated database name and local pg_dump binary
+        superuser = self._host_query(
+            host_socket_dir, port, "postgres", "SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
+        )
+        guarded = superuser == "t"
+        if guarded and (error := self._prepare_keeper(host_socket_dir, port, target)):
+            return error
+        vector = self._ephemeral_has_vector(ephemeral_socket_dir, user, database)
+        if (
+            vector
+            and self._host_query(
+                host_socket_dir, port, target, "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public"
+            )
+            is None
+        ):
+            return "pgvector could not be enabled in the copy"
+        if error := self._dump_and_restore(
+            database, ephemeral_socket_dir, host_socket_dir, port, user, target, guarded
+        ):
+            return error
+        if guarded:
+            if error := self._defuse(host_socket_dir, port, target):
+                return error
+            if (
+                self._host_query(host_socket_dir, port, "postgres", f'ALTER DATABASE "{target}" OWNER TO CURRENT_USER')
+                is None
+            ):
+                return "the copy could not be given to the current user"
+        return None
+
+    def _host_query(self, socket_dir: Path, port: str, database: str, sql: str) -> str | None:
+        """Run `sql` on the host PostgreSQL as the current user; return its output, None on error."""
+        result = subprocess.run(  # noqa: S603 - local psql binary, statements built by odev
             [
-                self._get_pg_bin("pg_dump"),
+                self._get_pg_bin("psql"),
+                "-X",
+                "-h",
+                str(socket_dir),
+                "-p",
+                port,
+                "-d",
+                database,
+                "-v",
+                "ON_ERROR_STOP=1",
+                "-tAq",
+                "-c",
+                sql,
+            ],
+            capture_output=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            logger.debug(f"Host query failed: {result.stderr.decode().strip()}")
+            return None
+        return result.stdout.decode().strip()
+
+    def _prepare_keeper(self, host_socket_dir: Path, port: str, target: str) -> str | None:
+        """Make sure `_KEEPER` exists without any right, and give it `target` to restore into."""
+        exists = self._host_query(
+            host_socket_dir, port, "postgres", f"SELECT 1 FROM pg_roles WHERE rolname = '{_KEEPER}'"
+        )
+        if (
+            exists == ""
+            and self._host_query(host_socket_dir, port, "postgres", f'CREATE ROLE "{_KEEPER}" NOLOGIN') is None
+        ):
+            return f"the role {_KEEPER} could not be created"
+        powerful = self._host_query(
+            host_socket_dir,
+            port,
+            "postgres",
+            "SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls OR rolreplication OR rolcanlogin"
+            " OR EXISTS (SELECT 1 FROM pg_auth_members m WHERE m.member = r.oid)"
+            f" FROM pg_roles r WHERE rolname = '{_KEEPER}'",
+        )
+        if powerful != "f":
+            return f"the role {_KEEPER} has rights it must not have: give it none, or drop it"
+        if (
+            self._host_query(host_socket_dir, port, "postgres", f'ALTER DATABASE "{target}" OWNER TO "{_KEEPER}"')
+            is None
+        ):
+            return f"the copy could not be given to {_KEEPER}"
+        return None
+
+    def _ephemeral_has_vector(self, ephemeral_socket_dir: Path, user: str, database: str) -> bool:
+        """Whether the session's database uses pgvector, which only a superuser may enable in the copy."""
+        result = subprocess.run(  # noqa: S603 - local psql binary, fixed statement
+            [
+                self._get_pg_bin("psql"),
+                "-X",
                 "-h",
                 str(ephemeral_socket_dir),
                 "-p",
@@ -424,34 +602,97 @@ class PostgresSandbox(OdevFrameworkMixin):
                 user,
                 "-d",
                 database,
-                "--no-owner",
-                "--no-privileges",
+                "-tAc",
+                "SELECT 1 FROM pg_extension WHERE extname = 'vector'",
             ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            capture_output=True,
+            check=False,
         )
-        restore = subprocess.Popen(  # noqa: S603 - validated database name and local psql binary
-            [
-                self._get_pg_bin("psql"),
-                "-h",
-                str(host_socket_dir),
-                "-p",
-                port,
-                "-d",
-                target,
-                "-v",
-                "ON_ERROR_STOP=1",
-            ],
-            stdin=dump.stdout,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        dump.stdout.close()
-        _, restore_err = restore.communicate()
-        dump_err = dump.stderr.read()
-        dump.wait()
-        if restore.returncode != 0 or dump.returncode != 0:
-            return (restore_err or dump_err).decode().strip()
+        return result.stdout.strip() == b"1"
+
+    def _dump_and_restore(  # noqa: PLR0913 - both ends of the copy
+        self,
+        database: str,
+        ephemeral_socket_dir: Path,
+        host_socket_dir: Path,
+        port: str,
+        user: str,
+        target: str,
+        guarded: bool,
+    ) -> str | None:
+        """Dump `database` (custom format, never SQL text run by psql) and restore it into `target`.
+
+        The extensions `target` already has are left out of the restore: `_KEEPER` may not create
+        nor comment them.
+        """
+        with tempfile.TemporaryDirectory(prefix=_ORPHAN_DIR_PREFIX) as work:
+            archive, listing = Path(work) / "dump", Path(work) / "list"
+            dump = subprocess.run(  # noqa: S603 - validated database name and local pg_dump binary
+                [
+                    self._get_pg_bin("pg_dump"),
+                    "-h",
+                    str(ephemeral_socket_dir),
+                    "-p",
+                    "5432",
+                    "-U",
+                    user,
+                    "-d",
+                    database,
+                    "-Fc",
+                    "--no-owner",
+                    "--no-privileges",
+                    "-f",
+                    str(archive),
+                ],
+                capture_output=True,
+                check=False,
+            )
+            if dump.returncode != 0:
+                return dump.stderr.decode().strip()
+            toc = subprocess.run(  # noqa: S603 - local pg_restore binary
+                [self._get_pg_bin("pg_restore"), "-l", str(archive)], capture_output=True, check=False
+            )
+            present = (
+                self._host_query(host_socket_dir, port, target, "SELECT string_agg(extname, ' ') FROM pg_extension")
+                or ""
+            ).split()
+            listing.write_text(_without_extensions(toc.stdout.decode(), present))
+            restore = subprocess.run(  # noqa: S603 - validated database name and local pg_restore binary
+                [
+                    self._get_pg_bin("pg_restore"),
+                    "-h",
+                    str(host_socket_dir),
+                    "-p",
+                    port,
+                    "-d",
+                    target,
+                    "--no-owner",
+                    "--no-privileges",
+                    "--exit-on-error",
+                    *(["--role", _KEEPER] if guarded else []),
+                    "-L",
+                    str(listing),
+                    str(archive),
+                ],
+                capture_output=True,
+                check=False,
+            )
+            if restore.returncode != 0:
+                return restore.stderr.decode().strip()
+        return None
+
+    def _defuse(self, host_socket_dir: Path, port: str, target: str) -> str | None:
+        """Make what `_KEEPER` restored in `target` run as `_KEEPER` only; refuse what would not."""
+        if self._host_query(host_socket_dir, port, target, _DEFUSE_SQL) is None:
+            return "the functions of the copy could not be made to run without rights"
+        unsafe = self._host_query(host_socket_dir, port, target, _UNSAFE_REFERENCES_SQL)
+        if unsafe is None:
+            return "the copy could not be checked"
+        if unsafe:
+            return (
+                f"it calls functions only a superuser may run ({unsafe.replace(chr(10), ', ')}): "
+                "kept, they would run with your PostgreSQL rights outside the sandbox"
+            )
         return None
 
     def _swap_in(self, host_socket_dir: Path, port: str, user: str, staging: str, name: str) -> bool:
