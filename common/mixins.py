@@ -24,6 +24,7 @@ from odev.common.odoobin import OdoobinProcess
 from odev.common.version import OdooVersion
 
 from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
+from odev.plugins.odev_plugin_ai.common.clipboard import ClipboardFolderError, prepare_clipboard
 from odev.plugins.odev_plugin_ai.common.agents_md import ensure_agents_md, ensure_sandbox_md
 from odev.plugins.odev_plugin_ai.common.handlers.base import find_agent
 from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
@@ -250,6 +251,12 @@ class AICommandMixin:
         aliases=["-d", "--dirs"],
         description="Comma-separated list of extra directories to include in the sandbox (read-write).",
         default=[],
+    )
+    clipboard = args.String(
+        aliases=["--clipboard"],
+        description="""An empty folder Odesk relays the images the user pastes through (Linux): odev puts
+        xclip, wl-paste and xsel stand-ins in it that serve only those images, read-only in the sandbox.""",
+        default=None,
     )
     ro_dirs = args.List(
         aliases=["--ro-dirs"],
@@ -772,10 +779,20 @@ class AICommandMixin:
         if self.args.keep_db is not None and not database:
             logger.warning("--keep-db needs a database cloned into the sandbox: nothing will be kept.")
 
+        clipboard = None
+        if getattr(self.args, "clipboard", None):
+            try:
+                clipboard = prepare_clipboard(self.args.clipboard)
+            except (ClipboardFolderError, OSError) as error:
+                logger.warning(f"Pasted images will not reach the agent: {error}")
+
         if not self._ensure_no_secrets(sandbox_dirs, [*extra_dirs, *extra_ro_bind_dirs]):
             return False
 
         agent = self.get_ai_agent()
+        if clipboard is not None:
+            agent.clipboard = clipboard
+            extra_ro_bind_dirs.append(str(clipboard))
 
         agent.handler.ensure_skills_discoverable()
         ensure_agents_md()

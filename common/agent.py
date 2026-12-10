@@ -71,6 +71,8 @@ class AgentCLI(OdevFrameworkMixin):
         self.headless = headless
         self.yolo = yolo or headless
         self.edit = edit and not headless
+        # The folder Odesk relays pasted images through (see `common.clipboard`), if any.
+        self.clipboard: Path | None = None
         self.profile = profile
 
         if edit and headless:
@@ -169,7 +171,10 @@ class AgentCLI(OdevFrameworkMixin):
 
     def _build_sandbox_path(self, active_venv_path: Path | None, host_home: Path) -> str:
         """Compose the PATH used inside the sandbox so the agent finds tools."""
-        items = [str(Path(sys.prefix) / "bin")]
+        # First: the clipboard stand-ins win over a real xclip, which has no display to reach.
+        clipboard = getattr(self, "clipboard", None)
+        items = [str(clipboard / "bin")] if clipboard else []
+        items.append(str(Path(sys.prefix) / "bin"))
         if active_venv_path:
             items.append(str(active_venv_path / "bin"))
 
