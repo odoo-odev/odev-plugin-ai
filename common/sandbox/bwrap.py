@@ -118,7 +118,9 @@ class BwrapSandbox(Sandbox):
 
             # Bind Wayland display socket if available
             wayland_display = os.environ.get("WAYLAND_DISPLAY")
-            if wayland_display:
+            # A socket name only: a path (`../bus`, `/run/user/1000/gnupg/...`) would bind another
+            # of the user's sockets, the D-Bus session or odev's own approval socket among them.
+            if wayland_display and Path(wayland_display).name == wayland_display and wayland_display != "..":
                 wayland_socket = runtime_dir / wayland_display
                 if wayland_socket.exists():
                     cmd.extend(["--bind-try", str(wayland_socket), str(wayland_socket)])
