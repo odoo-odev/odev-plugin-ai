@@ -26,8 +26,8 @@ _ORPHAN_DIR_PREFIX = "odev-ai-"
 _ORPHAN_MIN_AGE_SECONDS = 5 * 60
 
 
-# Bootstrap superuser of the ephemeral cluster. It is kept apart from the host
-# user's role on purpose: recent Odoo refuses to run when its own PostgreSQL role
+# Bootstrap superuser of the ephemeral cluster, locked (NOLOGIN) once the cluster is
+# set up, before the agent starts. It is kept apart from the host user's role on purpose: recent Odoo refuses to run when its own PostgreSQL role
 # is a superuser (a superuser can run OS commands and read/write files as the
 # postgres system user, which would defeat the sandbox). So the cluster's lone
 # superuser is used only for admin, and the host user gets a separate
@@ -279,7 +279,53 @@ class PostgresSandbox(OdevFrameworkMixin):
                     f"Host database {database!r} not found or could not be cloned; "
                     "the AI agent will initialize it as needed."
                 )
+        if pg_process and not self._lock_bootstrap_superuser(proxy_dir):
+            logger.error("The ephemeral PostgreSQL cluster could not be secured: the agent runs without it.")
+            self._stop(pg_process)
+            return None
         return pg_process
+
+    def _lock_bootstrap_superuser(self, socket_dir: Path) -> bool:
+        """Forbid any new login as the bootstrap superuser, once the cluster is set up.
+
+        The cluster trusts every local connection and its socket is the sandbox's: a superuser
+        login there could run programs (`COPY ... TO PROGRAM`) as the postgres process, which runs
+        on the host, outside the sandbox. The superuser is needed only to set the cluster up, so it
+        is locked before the agent starts; the agent's own role is unaffected.
+        """
+        try:
+            subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
+                [
+                    self._get_pg_bin("psql"),
+                    "-h",
+                    str(socket_dir),
+                    "-p",
+                    "5432",
+                    "-U",
+                    _BOOTSTRAP_SUPERUSER,
+                    "-d",
+                    "postgres",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-c",
+                    f'ALTER ROLE "{_BOOTSTRAP_SUPERUSER}" NOLOGIN;',
+                ],
+                check=True,
+                capture_output=True,
+            )
+        except Exception as e:  # noqa: BLE001 - reported, the caller then stops the cluster
+            logger.debug(f"Could not lock the bootstrap superuser: {e}")
+            return False
+        else:
+            return True
+
+    @staticmethod
+    def _stop(process: subprocess.Popen) -> None:
+        """Kill the ephemeral postgres and its backends (it heads its own process group)."""
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=10)
 
     @staticmethod
     def _host_socket_dir() -> Path | None:
