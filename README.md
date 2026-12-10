@@ -117,6 +117,7 @@ are never printed, not even masked.
 - Findings: you are asked to confirm; a `--headless` run does not start.
 - [`gitleaks`](https://github.com/gitleaks/gitleaks#installing) missing: an error says nothing was scanned, and the run
   goes on only after confirmation; a `--headless` run does not start.
+- A folder gitleaks could not scan (timeout, unreadable configuration): the same, it is never taken for a clean one.
 
 The same scan is available on its own, for a script or a GUI:
 
@@ -130,8 +131,8 @@ With `--format json`, stdout carries the JSON report and nothing else (logs go t
 {"status":"findings","scanned":["/path"],"findings":[{"rule":"aws-access-token","file":"/path/.env","line":3}],"failed":[]}
 ```
 
-`status` is `clean`, `findings` or `unavailable` (gitleaks missing, nothing scanned); `failed` lists the paths that could
-not be scanned. Exit code: `0` clean, `1` findings, `2` gitleaks missing or a path could not be scanned.
+`status` is `clean`, `findings`, `error` (a path could not be scanned) or `unavailable` (gitleaks missing, nothing
+scanned); `failed` lists the paths that could not be scanned, which `scanned` leaves out. Exit code: `0` clean, `1` findings, `2` gitleaks missing or a path could not be scanned.
 
 ## Skills
 
