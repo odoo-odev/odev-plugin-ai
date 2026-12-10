@@ -222,7 +222,12 @@ class ClaudeHandler(BaseAgentHandler):
         if yolo:
             cmd.append("--dangerously-skip-permissions")
         else:
-            allowed_tools = ["Bash(rtk:*)", "Bash(odev:*)", "Bash(git:*)", "Bash(pre-commit:*)", "Read", "Edit"]
+            # With content written by others in the prompt, no command runs unasked: git, odev and
+            # pre-commit (which runs what a repository configures) each go by the user first.
+            commands = (
+                [] if self.untrusted_prompt else ["Bash(rtk:*)", "Bash(odev:*)", "Bash(git:*)", "Bash(pre-commit:*)"]
+            )
+            allowed_tools = [*commands, "Read", "Edit"]
             # Tools of a server are named mcp__<server>__<tool>; the bare server name
             # allows all of them, so a prompt telling the agent to call an MCP tool does
             # not turn into a permission prompt per tool.

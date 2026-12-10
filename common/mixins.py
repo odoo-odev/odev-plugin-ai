@@ -434,8 +434,8 @@ class AICommandMixin:
             edit=self.args.edit,
             profile=self.args.profile or os.environ.get("ODESK_PROFILE") or None,
             settings=self._resolve_settings(final_cli),
-            # A pasted task is written by others (a client, an e-mail): it must not lead to GitHub writes.
-            github_read_only=bool(getattr(self.args, "paste", False)),
+            # A pasted task is written by others (a client, an e-mail): no GitHub write, no command unasked.
+            untrusted_prompt=bool(getattr(self.args, "paste", False)),
         )
         if self.args.structured:
             if not agent.handler.structured_protocol:

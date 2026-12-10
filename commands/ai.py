@@ -105,6 +105,25 @@ class AICommand(DatabaseCommand, AICommandMixin):
                 return
         self.console.input("Copy what you want to send, then press Enter to read it from the clipboard...")
 
+    def _check_unattended_paste(self) -> None:
+        """Refuse a pasted task with nobody to approve what the agent runs, or have the user confirm it.
+
+        A pasted task is written by others and could steer the agent; the commands it runs are what
+        the user approves one by one. ``--headless`` approves them all and has nobody to ask: it is
+        refused. ``-y`` approves them all too, which the user, at the keyboard, confirms first.
+        """
+        if self.args.headless:
+            raise self.error(
+                "--paste cannot run with --headless: a pasted task is written by others and could steer the "
+                "agent, and with --headless every command it runs is approved with nobody to see it."
+            )
+        if self.args.yolo and not self.console.confirm(
+            "-y approves every command the agent runs, and the pasted task, written by others (the client, "
+            "an e-mail), could steer it. Approve them all anyway?",
+            default=False,
+        ):
+            raise self.error("Run again without -y: the agent will ask before each command.")
+
     def run(self) -> None:
         # If database was provided but doesn't exist, we assume it's the start of the prompt
         # This allows 'odev ai "some prompt"' to work even though argparse puts "some prompt" in 'database'
@@ -133,6 +152,7 @@ class AICommand(DatabaseCommand, AICommandMixin):
         # others, it is material to work on, and the prompt holds only the user's own words.
         pasted: Path | None = None
         if self.args.paste:
+            self._check_unattended_paste()
             self._wait_for_copy()
             try:
                 pasted = save_pasted_task()

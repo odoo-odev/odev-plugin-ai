@@ -43,3 +43,17 @@ def test_yolo_skips_the_permission_mode(tmp_path: Path) -> None:
     cmd = command(tmp_path, yolo=True)
     assert "--dangerously-skip-permissions" in cmd
     assert mode_in(cmd) is None
+
+
+def allowed_in(cmd: list[str]) -> list[str]:
+    return cmd[cmd.index("--allowedTools") + 1].split(",")
+
+
+def test_a_pasted_task_lets_no_command_run_unasked(tmp_path: Path) -> None:
+    """Content written by others is in the prompt: git, odev and pre-commit go by the user first."""
+    handler = ClaudeHandler("claude", tmp_path, None)
+    assert "Bash(git:*)" in allowed_in(handler.get_command(None, None, [], None, headless=False, yolo=False))
+    handler.untrusted_prompt = True
+    allowed = allowed_in(handler.get_command(None, None, [], None, headless=False, yolo=False))
+    assert not [tool for tool in allowed if tool.startswith("Bash")]
+    assert {"Read", "Edit"} <= set(allowed)
