@@ -57,3 +57,15 @@ def test_a_pasted_task_lets_no_command_run_unasked(tmp_path: Path) -> None:
     allowed = allowed_in(handler.get_command(None, None, [], None, headless=False, yolo=False))
     assert not [tool for tool in allowed if tool.startswith("Bash")]
     assert {"Read", "Edit"} <= set(allowed)
+
+
+@pytest.mark.parametrize("yolo", [False, True])
+def test_a_plan_first_session_starts_in_plan_mode(tmp_path: Path, yolo: bool) -> None:
+    """Asked for this run, planning wins over -y and over the user's own default mode."""
+    handler = ClaudeHandler("claude", tmp_path, None)
+    (tmp_path / ".claude").mkdir()
+    (tmp_path / ".claude" / "settings.json").write_text(json.dumps({"permissions": {"defaultMode": "auto"}}))
+    handler.plan_first = True
+    cmd = handler.get_command(None, None, [], None, headless=False, yolo=yolo)
+    assert mode_in(cmd) == "plan"
+    assert "--dangerously-skip-permissions" not in cmd

@@ -7,6 +7,8 @@ plugin, which pulls the task from a task database and resolves the client's code
 the task is whatever was copied.
 """
 
+from odev.common import args
+
 from odev.plugins.odev_plugin_ai.common.aliases import PasteAliasCommand
 from odev.plugins.odev_plugin_ai.common.mixins import GUIDELINES_SKILL, AICommandMixin
 
@@ -19,6 +21,13 @@ class ScaffoldCommand(PasteAliasCommand):
     """Scaffold an Odoo module from a task, reading the task from the clipboard."""
 
     _name = "scaffold"
+
+    plan = args.Flag(
+        aliases=["--plan"],
+        description="Have the agent show its plan of the module first, and write nothing before the user "
+        "approves it (Claude Code only).",
+        default=False,
+    )
 
     # The base already carries GUIDELINES_SKILL; the SaaS skill is added so an agent that
     # finds the module has to be importable has read what that allows. Both are named in

@@ -55,6 +55,7 @@ STRUCTURED_FLAGS = (
 
 class ClaudeHandler(BaseAgentHandler):
     structured_protocol = "claude"
+    plans = True
     system_prompt_flag = "--append-system-prompt"
     instructions_file = ".claude/CLAUDE.md"
     # The folders the user opened next to the main one come in through --add-dir, whose
@@ -219,7 +220,11 @@ class ClaudeHandler(BaseAgentHandler):
             # --resume, not --session-id: the latter *names a new* session, and handed
             # the id of one that already exists it refuses to start at all.
             cmd.extend(["--resume", resume])
-        if yolo:
+        if self.plan_first:
+            # Planning wins over -y and over the user's own mode: asked for this run, it is what
+            # holds the writes back until the plan is approved.
+            cmd.extend(["--permission-mode", "plan"])
+        elif yolo:
             cmd.append("--dangerously-skip-permissions")
         else:
             # With content written by others in the prompt, no command runs unasked: git, odev and

@@ -91,6 +91,14 @@ class BaseAgentHandler:
     Such content could steer the agent: the commands it would run unasked are then asked for.
     """
 
+    plan_first: bool = False
+    """Whether the session starts by planning: the agent explores and shows a plan, then writes
+    nothing until the user approves it. Set by `AgentCLI`; only handlers with :attr:`plans` act on it.
+    """
+
+    plans: bool = False
+    """Whether this agent can be started in a planning mode, from its command line."""
+
     exports_github_token: bool = True
     """Whether the GitHub token of the user is handed to the agent as `GITHUB_TOKEN` / `GH_TOKEN`.
 

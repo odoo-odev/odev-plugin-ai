@@ -79,6 +79,7 @@ class AgentCLI(OdevFrameworkMixin):
         profile: str | None = None,
         settings: Path | None = None,
         untrusted_prompt: bool = False,
+        plan_first: bool = False,
     ):
         super().__init__()
         host_home = Path.home().resolve()
@@ -104,6 +105,9 @@ class AgentCLI(OdevFrameworkMixin):
         self.handler = get_agent_handler(cli, host_home, Odev())
         self.handler.settings_file = settings
         self.handler.untrusted_prompt = untrusted_prompt
+        if plan_first and not self.handler.plans:
+            logger.warning(f"{cli} cannot be started on a plan: --plan is ignored, the session starts as usual.")
+        self.handler.plan_first = plan_first and self.handler.plans
         self.sandbox = get_sandbox(
             cli=cli,
             handler=self.handler,

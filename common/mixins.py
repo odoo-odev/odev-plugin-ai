@@ -436,6 +436,7 @@ class AICommandMixin:
             settings=self._resolve_settings(final_cli),
             # A pasted task is written by others (a client, an e-mail): no GitHub write, no command unasked.
             untrusted_prompt=bool(getattr(self.args, "paste", False)),
+            plan_first=bool(getattr(self.args, "plan", False)),
         )
         if self.args.structured:
             if not agent.handler.structured_protocol:

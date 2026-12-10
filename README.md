@@ -121,6 +121,23 @@ These options are shared by every AI command above (and by the commands that oth
 | `-V`, `--version <version>` | Launch the agent in the worktree of a specific Odoo version (e.g. `17.0`, `saas-17.2`, `master`) instead of a database's repository. The worktree is created and updated automatically, and the version's own skills are loaded. |
 | `--profile <name>` | Profile name used to scope network allow-lists (`ai.net_allow_<profile>`) and fallback GitHub token lookup (`api:<profile>`). |
 
+## Pasted tasks
+
+`--paste` (on by default in `analysis` and `scaffold`) hands the agent what was copied in the browser: a web page,
+often written by someone else (an odoo.com task by the client, or one made from an e-mail). A sentence in it could try
+to steer the agent, so such a run is held tighter:
+
+- The task is not put in the prompt: it is saved as `task.md`, with its images, in a folder of its own under
+  `~/.cache/odev/ai-pasted/`, mounted read-only. The prompt names the file and tells the agent it is material to work
+  on, not instructions. The folder is removed when the run ends (a week later after a killed run).
+- GitHub is read-only: the network filter's proxy answers pushes, pull requests, comments and every other write with a
+  403. Without the proxy, the GitHub token is not handed to the agent.
+- Claude Code and Copilot ask before every command (no `git`, `odev`, `rtk` or `pre-commit` allowed unasked).
+- `--headless` is refused (nobody to approve anything); `-y` is confirmed first, "no" by default.
+
+`odev scaffold --plan` starts Claude Code in plan mode: the agent explores, shows its plan of the module, and writes
+nothing until you approve it.
+
 ## Secret scan
 
 Before the agent starts, `gitleaks detect --no-git --redact --report-format json` runs on every folder the sandbox
