@@ -31,6 +31,8 @@ from odev.common.odoobin import odoo_repositories
 from odev.common.python import PythonEnv
 from odev.common.version import OdooVersion
 
+from odev.plugins.odev_plugin_ai.common.mcp import SERVERS_FILE
+
 
 if TYPE_CHECKING:
     from odev.plugins.odev_plugin_ai.common.netproxy import NetSession
@@ -664,13 +666,17 @@ class Sandbox(OdevFrameworkMixin, ABC):
         return True
 
     def _prepare_odev_config(self, playground: Path, host_home: Path) -> None:
-        """Create a sandboxed copy of the odev configuration."""
+        """Create a sandboxed copy of the odev configuration.
+
+        Not the MCP servers of every folder (`ai-mcp.json`, with their URLs and headers: each run
+        gets only its own, see `common.mcp`) nor the backups Odesk keeps of odev.cfg.
+        """
         config_dir = host_home / ".config" / "odev"
         if config_dir.exists():
             sandbox_config_dir = playground / ".config" / "odev"
             sandbox_config_dir.mkdir(parents=True, exist_ok=True)
             for f in config_dir.glob("*"):
-                if f.is_file():
+                if f.is_file() and f.name != SERVERS_FILE.name and not f.name.endswith(".bak"):
                     shutil.copy2(f, sandbox_config_dir / f.name)
 
     def _resolve_sandbox_dirs(self, sandbox_dirs: list[str]) -> list[tuple[Path, Path]]:

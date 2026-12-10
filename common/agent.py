@@ -119,10 +119,8 @@ class AgentCLI(OdevFrameworkMixin):
             if p.exists():
                 agent_dirs.append(p)
 
-        # Include .env if it exists in the current directory
-        env_file = Path.cwd() / ".env"
-        if env_file.exists():
-            agent_files.append(env_file)
+        # The current directory's `.env` is not mounted on its own: in a working folder the agent
+        # already sees it, scanned with the folder; outside one it would be handed unscanned.
 
         self.handler.prepare_login(self.console, self.config.ai, self.headless)
         agent_cmd = self.handler.get_command(
