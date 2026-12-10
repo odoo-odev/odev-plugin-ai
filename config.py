@@ -136,9 +136,9 @@ class AiSection(Section):
         `ai.net_allow_<profile>`); any other host is asked about (via Odesk, a tmux popup,
         a desktop notification or `odev ai-net`), and refused when nobody answers.
         In audit mode, every host passes and extra hosts are reported at the end of the session.
-        The GitHub token of the profile stays on the host. Linux only.
+        The GitHub token of the profile stays on the host. On unless set otherwise. Linux only.
         """
-        return self.get("net_filter", "off")
+        return self.get("net_filter", "on")
 
     @net_filter.setter
     def net_filter(self, value: str):
