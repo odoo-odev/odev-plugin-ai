@@ -269,7 +269,9 @@ class SeatbeltSandbox(Sandbox):
         rw_raw.extend(f for f in spec.agent_files if f.exists())
 
         if spec.pg_process is not None:
-            rw_raw.extend([spec.proxy_dir, spec.pg_data_dir])
+            # The socket's folder only: the data dir holds the cluster's configuration (pg_hba.conf,
+            # archive_command...), which the postgres running on the host would obey.
+            rw_raw.append(spec.proxy_dir)
 
         rw_literals.extend(self._discover_ide_sockets())
 
@@ -304,14 +306,16 @@ class SeatbeltSandbox(Sandbox):
         lines.extend(f"(deny file-write* (subpath {_sbpl_quote(p)}))" for p in deny_system)
 
         lines.append("")
-        lines.append(";; --- Block writes to user credentials & private comms -------")
-        lines.extend(f"(deny file-write* (subpath {_sbpl_quote(p)}))" for p in deny_secrets)
-
-        lines.append("")
         lines.append(";; --- Re-allow writes the agent legitimately needs -----------")
         lines.append(";; (these override the broader denies above for paths inside them)")
         lines.extend(f"(allow file-write* (literal {_sbpl_quote(lit)}))" for lit in rw_lit)
         lines.extend(f"(allow file-write* (subpath {_sbpl_quote(p)}))" for p in rw_subpaths)
+
+        lines.append("")
+        lines.append(";; --- Block writes to user credentials & private comms -------")
+        lines.append(";; (after the allows: the last matching rule wins, so a writable parent")
+        lines.append(";; folder, the home or ~/.config, can never lift them)")
+        lines.extend(f"(deny file-write* (subpath {_sbpl_quote(p)}))" for p in deny_secrets)
 
         git_ro_binds = [(src, dst) for src, dst, ro in collect_git_protection_binds(spec.final_binds) if ro]
         if git_ro_binds:

@@ -333,3 +333,38 @@ def test_collect_protected_config_masks_covers_odesk_dirs(tmp_path):
 
     # Read-only or unrelated binds produce no mask.
     assert collect_protected_config_masks([_bind(odesk_cfg, ro=True), _bind(other)], home) == []
+
+
+def test_seatbelt_secrets_stay_denied_under_a_writable_parent(tmp_path: Path) -> None:
+    """A writable home or ~/.config must not lift the deny on ~/.ssh or Odesk's settings (last rule wins)."""
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    sandbox = SeatbeltSandbox.__new__(SeatbeltSandbox)
+    sandbox._discover_ide_sockets = list
+    spec = ExecutionSpec(
+        agent_cmd=["claude"],
+        final_binds=[_bind(home)],
+        agent_dirs=[],
+        agent_files=[],
+        env={},
+        secrets=[],
+        cwd=str(home),
+        playground=tmp_path / "playground",
+        sandbox_tmp=tmp_path / "tmp",
+        proxy_dir=tmp_path / "pg",
+        pg_data_dir=tmp_path / "pgdata",
+        pg_process=object(),
+    )
+
+    profile = sandbox._build_profile(
+        spec=spec,
+        host_home=home,
+        chrome_wrapper=tmp_path / "chrome",
+        secrets_file=None,
+        launcher=tmp_path / "launcher.sh",
+    ).splitlines()
+
+    allow_home = profile.index(f'(allow file-write* (subpath "{home.resolve()}"))')
+    deny_ssh = profile.index(f'(deny file-write* (subpath "{(home / ".ssh").resolve()}"))')
+    assert allow_home < deny_ssh
+    assert not any(str((tmp_path / "pgdata").resolve()) in line for line in profile)
