@@ -304,19 +304,21 @@ def log_report(report: dict) -> None:
 def build_report(paths: list[str | Path], trusted: list[Path] | None = None) -> dict:
     """Scan ``paths`` and return the report: what a command prints with ``--format json``.
 
-    ``status`` is ``clean``, ``findings`` or ``unavailable`` (gitleaks is missing, nothing was scanned);
-    ``failed`` lists the paths gitleaks could not scan. Directories under the ``trusted`` roots are
-    scanned for what their git checkouts do not hold committed, see :func:`scan_uncommitted`.
+    ``status`` is ``findings``, ``error`` (a path could not be scanned: never taken for clean),
+    ``clean`` or ``unavailable`` (gitleaks is missing, nothing was scanned); ``failed`` lists the
+    paths gitleaks could not scan, which ``scanned`` leaves out. Directories under the ``trusted``
+    roots are scanned for what their git checkouts do not hold committed, see :func:`scan_uncommitted`.
     """
-    scanned = _dedupe_paths(paths)
+    paths = _dedupe_paths(paths)
 
     if not gitleaks_available():
         return {"status": "unavailable", "scanned": [], "findings": [], "failed": []}
 
-    findings, failed = scan_paths(scanned, trusted)
+    findings, failed = scan_paths(paths, trusted)
+    status = "findings" if findings else "error" if failed else "clean"
     return {
-        "status": "findings" if findings else "clean",
-        "scanned": scanned,
+        "status": status,
+        "scanned": [path for path in paths if path not in failed],
         "findings": [asdict(finding) for finding in findings],
         "failed": failed,
     }
