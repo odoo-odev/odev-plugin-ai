@@ -65,6 +65,17 @@ def test_single_repo_pins_git_dir_and_protects_hooks_and_config(tmp_path: Path) 
     ]
 
 
+def test_missing_hooks_folder_is_created_and_protected(tmp_path: Path) -> None:
+    """A repository without a hooks folder must not let the agent create one git would run on the host."""
+    git_dir = _make_repo(tmp_path)
+    (git_dir / "hooks").rmdir()
+
+    result = collect_git_protection_binds([_bind(tmp_path)])
+
+    assert (git_dir / "hooks").is_dir()
+    assert (git_dir / "hooks", git_dir / "hooks", True) in result
+
+
 def test_recursive_discovery_finds_nested_repos_and_worktrees(tmp_path: Path) -> None:
     repo_a = _make_repo(tmp_path / "repo_a")
     nested = _make_repo(tmp_path / "repo_a" / "vendor" / "nested_repo")

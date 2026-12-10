@@ -125,6 +125,18 @@ def _collect_worktree_binds(
     return result
 
 
+def _ensure_hooks_dir(git_dir: Path) -> None:
+    """Create a repository's missing ``hooks`` folder, empty, so it can be mounted read-only.
+
+    A repository made without git's template has none: unprotected, the agent could create it
+    and put in a hook that git, run on the host, would then execute outside the sandbox.
+    """
+    hooks = git_dir / "hooks"
+    if not hooks.exists() and not hooks.is_symlink():
+        with contextlib.suppress(OSError):
+            hooks.mkdir()
+
+
 def _collect_git_dir_binds(
     git_dir: Path, guest_git_dir: Path, writable_roots: list[Path]
 ) -> list[tuple[Path, Path, bool]]:
@@ -141,6 +153,7 @@ def _collect_git_dir_binds(
     """
     result: list[tuple[Path, Path, bool]] = [(git_dir, guest_git_dir, False)]
 
+    _ensure_hooks_dir(git_dir)
     for entry in _GIT_PROTECTED_ENTRIES:
         src = git_dir / entry
         if src.exists() and not src.is_symlink():
