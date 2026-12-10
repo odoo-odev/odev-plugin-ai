@@ -251,6 +251,12 @@ class AICommandMixin:
         description="Comma-separated list of extra directories to include in the sandbox (read-write).",
         default=[],
     )
+    ro_dirs = args.List(
+        aliases=["--ro-dirs"],
+        description="""Comma-separated list of extra directories the sandbox reads but cannot change: tools or
+        references a later session runs or trusts.""",
+        default=[],
+    )
 
     profile = args.String(
         aliases=["--profile"],
@@ -742,10 +748,11 @@ class AICommandMixin:
         explicit_version = version or self.args.version
         sandbox_dirs = self._get_sandbox_dirs(database, explicit_version)
         extra_dirs = [str(d) for d in self.args.dirs]
+        extra_ro_bind_dirs = [*(extra_ro_bind_dirs or []), *(str(d) for d in getattr(self.args, "ro_dirs", None) or [])]
 
         # The search for the repositories to protect takes seconds: it runs while the secret
         # scan, the questions below and PostgreSQL take their own time.
-        prefetch_git_entries([*sandbox_dirs, *extra_dirs, *writable_infrastructure(self.odev)])
+        prefetch_git_entries([*sandbox_dirs, *extra_dirs, *extra_ro_bind_dirs, *writable_infrastructure(self.odev)])
 
         # The venv is picked from the version the developer named, then from the checkout
         # they are standing in - but only when no database is given, whose own version is
@@ -765,7 +772,7 @@ class AICommandMixin:
         if self.args.keep_db is not None and not database:
             logger.warning("--keep-db needs a database cloned into the sandbox: nothing will be kept.")
 
-        if not self._ensure_no_secrets(sandbox_dirs, [*extra_dirs, *(extra_ro_bind_dirs or [])]):
+        if not self._ensure_no_secrets(sandbox_dirs, [*extra_dirs, *extra_ro_bind_dirs]):
             return False
 
         agent = self.get_ai_agent()
@@ -788,7 +795,7 @@ class AICommandMixin:
             prompt,
             sandbox_dirs=sandbox_dirs,
             extra_bind_dirs=extra_dirs or None,
-            extra_ro_bind_dirs=extra_ro_bind_dirs,
+            extra_ro_bind_dirs=extra_ro_bind_dirs or None,
             mcp_servers=mcp_servers,
             database=database,
             version=str(venv_version) if venv_version else None,
