@@ -814,3 +814,88 @@ def test_a_new_run_leaves_the_network_of_a_running_one(runtime_dir: Path, monkey
     finally:
         session.stop()
     assert not session.shared_dir.exists()
+
+
+@pytest.mark.parametrize(
+    ("method", "host", "target", "body", "writes"),
+    [
+        ("GET", "api.github.com", "/repos/odoo-ps/x/pulls", None, False),
+        ("HEAD", "github.com", "/odoo-ps/x", None, False),
+        ("GET", "github.com", "/odoo-ps/x.git/info/refs?service=git-upload-pack", None, False),
+        ("POST", "github.com", "/odoo-ps/x.git/git-upload-pack", None, False),
+        ("POST", "github.com", "/odoo-ps/x.git/info/lfs/objects/batch", None, False),
+        ("POST", "github.com", "/login/oauth/access_token", None, False),
+        ("POST", "api.github.com", "/graphql", b'{"query":"{ viewer { login } }"}', False),
+        ("POST", "api.github.com", "/graphql", b'{"query":"query Q { repository(owner:\\"a\\") { id } }"}', False),
+        # A push, in both of its steps, from a client of any method.
+        ("GET", "github.com", "/odoo-ps/x.git/info/refs?service=git-receive-pack", None, True),
+        ("POST", "github.com", "/odoo-ps/x.git/git-receive-pack", None, True),
+        ("POST", "api.github.com", "/repos/odoo-ps/x/issues/1/comments", None, True),
+        ("PATCH", "api.github.com", "/repos/odoo-ps/x/pulls/1", None, True),
+        ("DELETE", "api.github.com", "/repos/odoo-ps/x/git/refs/heads/main", None, True),
+        ("PUT", "uploads.github.com", "/repos/odoo-ps/x/releases/1/assets", None, True),
+        ("POST", "api.github.com", "/graphql", b'{"query":"mutation CreatePR { x }"}', True),
+        ("POST", "api.github.com", "/graphql", b'[{"query":"{ a }"},{"query":"{b}mutation M{c}"}]', True),
+        # What cannot be read as plain queries counts as a write.
+        ("POST", "api.github.com", "/graphql", None, True),
+        ("POST", "api.github.com", "/graphql", b"not json", True),
+        ("POST", "api.github.com", "/graphql", b'{"extensions":{"persistedQuery":{}}}', True),
+        ("POST", "github.com", "/odoo-ps/x/pull/1/comment", None, True),
+    ],
+)
+def test_github_request_writes(method: str, host: str, target: str, body: bytes | None, writes: bool) -> None:
+    assert netproxy.github_request_writes(method, host, target, body) is writes
+
+
+def test_a_read_only_session_refuses_github_writes_before_github_sees_them(
+    runtime_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The write is answered by the proxy: no connection to GitHub, the token never sent."""
+    session = netproxy.NetSession(
+        profile="perso",
+        allow=[],
+        deny=[],
+        github_token=FAKE_TOKEN,
+        github_read_only=True,
+        cwd="/w",
+        on_always=print,
+        interactive=False,
+    )
+    sent: list[bytes] = []
+
+    class _Tls:
+        def __init__(self) -> None:
+            self.head = b"POST /repos/odoo-ps/x/issues/1/comments HTTP/1.1\r\nHost: api.github.com\r\n\r\n"
+
+        def recv(self, _size: int) -> bytes:
+            head, self.head = self.head, b""
+            return head
+
+        def sendall(self, data: bytes) -> None:
+            sent.append(data)
+
+        def settimeout(self, _value: float) -> None:
+            pass
+
+        def unwrap(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    assert session.ca
+    monkeypatch.setattr(
+        session.ca, "server_context", lambda _host: type("C", (), {"wrap_socket": lambda *_a, **_k: _Tls()})()
+    )
+
+    def no_upstream(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("GitHub must not be reached")
+
+    monkeypatch.setattr(netproxy, "_connect_upstream", no_upstream)
+    try:
+        session._github(socket.socket(), "api.github.com")
+        assert sent and sent[0].startswith(b"HTTP/1.1 403 Forbidden")
+        assert b"only reads GitHub" in sent[0]
+        assert session.history[-1]["kind"] == "readonly"
+    finally:
+        session.stop()

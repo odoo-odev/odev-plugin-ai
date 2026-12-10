@@ -78,6 +78,7 @@ class AgentCLI(OdevFrameworkMixin):
         edit: bool = False,
         profile: str | None = None,
         settings: Path | None = None,
+        github_read_only: bool = False,
     ):
         super().__init__()
         host_home = Path.home().resolve()
@@ -92,6 +93,8 @@ class AgentCLI(OdevFrameworkMixin):
         # The folder Odesk relays pasted images through (see `common.clipboard`), if any.
         self.clipboard: Path | None = None
         self.profile = profile
+        # The prompt carries content written by others (a pasted task): no write to GitHub.
+        self.github_read_only = github_read_only
 
         if edit and headless:
             # Nothing to open an editor on, and nobody to close it: --headless exists to
@@ -350,6 +353,13 @@ class AgentCLI(OdevFrameworkMixin):
                 env.update(net.env(export_github_token=self.handler.exports_github_token))
                 agent_cmd = net.wrap(agent_cmd)
                 secrets = []
+            elif self.github_read_only:
+                # Without the proxy, reads cannot be told from writes: the token is kept back.
+                logger.info(
+                    "The GitHub token is not handed to the agent: this run starts from pasted content, "
+                    "written by others, which could steer it into pushing or commenting on GitHub."
+                )
+                secrets = []
             else:
                 secrets = self._setup_github_token(cwd) if self.handler.exports_github_token else []
 
@@ -443,6 +453,7 @@ class AgentCLI(OdevFrameworkMixin):
             github_token=token,
             github_token_for_org=token_for_org,
             github_home_org=cwd_org,
+            github_read_only=self.github_read_only,
             cwd=cwd,
             on_always=lambda host: valid_grant(host) and self.config.ai.add_net_allow(host, profile),
             on_remove_always=lambda host: self.config.ai.remove_net_allow(host, profile),
