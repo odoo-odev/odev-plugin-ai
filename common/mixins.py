@@ -47,6 +47,61 @@ _USER_DIR_LINE = re.compile(r'^\s*XDG_[A-Z_]+_DIR\s*=\s*"(?P<path>.*)"\s*$')
 """A line of the freedesktop ``user-dirs.dirs`` file, e.g. ``XDG_DOWNLOAD_DIR="$HOME/..."``."""
 
 
+USUAL_USER_DIRS = (
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Library",
+    "Movies",
+    "Music",
+    "Pictures",
+    "Public",
+    "Templates",
+    "Videos",
+)
+"""The personal folders' usual names, for a home without ``user-dirs.dirs``."""
+
+SYSTEM_DIRS = frozenset(
+    Path(d)
+    for d in (
+        "/",
+        "/Applications",
+        "/Library",
+        "/System",
+        "/Users",
+        "/Volumes",
+        "/bin",
+        "/boot",
+        "/etc",
+        "/home",
+        "/lib",
+        "/opt",
+        "/private",
+        "/root",
+        "/sbin",
+        "/srv",
+        "/usr",
+        "/var",
+    )
+)
+"""System folders, never a working directory (a project below ``/opt`` or ``/srv`` is fine)."""
+
+SECRET_DIRS = (".aws", ".config/gh", ".config/odev", ".docker", ".gnupg", ".kube", ".password-store", ".ssh")
+"""Folders of the home holding keys, tokens or odev's own settings, nothing inside them handed to an agent."""
+
+SETTINGS_ROOTS = (".config", ".local", ".local/share")
+"""Settings folders of the home, too broad as a whole."""
+
+
+def is_sensitive_dir(target: Path, home: Path) -> bool:
+    """Return whether ``target`` (resolved) is a system folder or holds the user's keys or settings."""
+    return (
+        target in SYSTEM_DIRS
+        or any(target == home / d or home / d in target.parents for d in SECRET_DIRS)
+        or any(target == home / d for d in SETTINGS_ROOTS)
+    )
+
+
 def home_root_folders(home: Path) -> set[Path]:
     """Return the personal top-level folders sitting directly under ``home``.
 
@@ -57,14 +112,14 @@ def home_root_folders(home: Path) -> set[Path]:
     them would be handed the whole folder, so the run falls back to the playground there;
     anything deeper opens in place, exposing only that subfolder.
 
-    When the config is absent (no desktop, a fresh home) there are no known personal
-    folders to name, and only the home directory itself is guarded.
+    When the config is absent (macOS, WSL, a minimal Linux) the folders are not named anywhere
+    but still hold the user's files: their usual names stand in.
     """
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
     try:
         lines = (config_home / "user-dirs.dirs").read_text(encoding="utf-8").splitlines()
     except OSError:
-        return set()
+        return {home / name for name in USUAL_USER_DIRS}
 
     folders: set[Path] = set()
     for line in lines:
@@ -599,13 +654,13 @@ class AICommandMixin:
         odev_home = self.odev.home_path.resolve()
 
         # The agent opens in the directory it was launched from, wherever that is, with
-        # three exceptions that would hand it a whole personal tree rather than one piece
-        # of work: the home directory itself, one of its standard top-level folders
-        # (Documents, Downloads, ...), and odev's own home - which, with the legacy
+        # exceptions that would hand it a whole personal tree rather than one piece of work:
+        # the home directory itself, one of its standard top-level folders (Documents,
+        # Downloads, ...), a system folder or one of keys and settings, and odev's own home - which, with the legacy
         # layout, is the clone of odev itself. There, and whenever --sandbox is passed,
         # the run falls back to a throwaway playground that exposes no personal folder.
         in_odev_home = target_dir == odev_home or odev_home in target_dir.parents
-        is_home_root = target_dir == home or target_dir in home_root_folders(home)
+        is_home_root = target_dir == home or target_dir in home_root_folders(home) or is_sensitive_dir(target_dir, home)
 
         if self.args.sandbox or is_home_root or in_odev_home:
             playground = self.odev.home_path / "playground"
