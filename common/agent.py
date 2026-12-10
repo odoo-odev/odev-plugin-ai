@@ -367,7 +367,9 @@ class AgentCLI(OdevFrameworkMixin):
         if mode not in ("on", "audit"):
             return None
         if not sys.platform.startswith("linux"):
-            logger.warning("ai.net_filter is only supported on Linux for now: the sandbox keeps the network.")
+            # On by default: only a filter the user asked for is worth a warning where it cannot run.
+            if self.config.ai.get("net_filter", None):
+                logger.warning("ai.net_filter is only supported on Linux for now: the sandbox keeps the network.")
             return None
         repo_path = getattr(getattr(self.config, "odev", None), "repo_path", None)
         cwd_org = detect_github_org(cwd, repo_path=repo_path)
