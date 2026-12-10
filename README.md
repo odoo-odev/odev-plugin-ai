@@ -182,6 +182,18 @@ in the conversation. When that cannot work (the agent's instruction file is not 
 starts in the home, or on macOS), Claude and opencode get the note in their system prompt, the other agents at the top
 of the first message.
 
+## What of your machine the sandbox does not reach
+
+- **Your editors**: the sockets VS Code, Cursor or Antigravity listen on are not in the sandbox. They drive the editor
+  running on your machine, which opens, installs and runs what it is told, outside the sandbox.
+- **Your display** (Linux): no Wayland nor X11 socket unless `odev config ai.display on`. A program reaching the display
+  reads and writes the clipboard, sees the screen and types into your windows; browsers (Odoo tours) run headless
+  without it. An agent then cannot read an image from the clipboard itself.
+- **Your pre-commit cache** (`~/.cache/pre-commit`): its hook environments run on your machine at your next commit, so
+  the agent gets a copy it may change and that is dropped with the session (an overlay on Linux, the cache read-only and
+  a new one beside it on macOS and older bubblewrap). Hooks already installed are reused, new ones are installed for the
+  session only.
+
 ## MCP servers
 
 MCP servers are configured per folder in `~/.config/odev/ai-mcp.json` (Odesk writes it from a project's settings),

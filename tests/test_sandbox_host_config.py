@@ -60,7 +60,6 @@ def test_bwrap_stops_nested_user_namespaces_where_it_can(
 def test_seatbelt_denies_writes_to_the_global_git_config(tmp_path: Path) -> None:
     home = tmp_path / "home"
     sandbox = SeatbeltSandbox.__new__(SeatbeltSandbox)
-    sandbox._discover_ide_sockets = list
     spec = ExecutionSpec(
         agent_cmd=["claude"],
         final_binds=[],

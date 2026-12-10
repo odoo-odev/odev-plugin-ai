@@ -253,6 +253,7 @@ def test_bwrap_layers_git_protection_after_workspace_binds(tmp_path: Path) -> No
         final_binds=[_bind(workspace)],
         host_home=tmp_path / "home",
         playground=tmp_path / "playground",
+        sandbox_tmp=tmp_path / "tmp",
     )
 
     ws_idx = cmd.index(str(workspace))
@@ -277,7 +278,6 @@ def test_seatbelt_denies_git_hooks_and_config_after_rw_allow(tmp_path: Path) -> 
     wt_git.write_text(f"gitdir: {git_dir}\n")
 
     sandbox = SeatbeltSandbox.__new__(SeatbeltSandbox)
-    sandbox._discover_ide_sockets = list
     spec = ExecutionSpec(
         agent_cmd=["claude"],
         final_binds=[_bind(workspace)],
@@ -340,7 +340,6 @@ def test_seatbelt_secrets_stay_denied_under_a_writable_parent(tmp_path: Path) ->
     home = tmp_path / "home"
     (home / ".ssh").mkdir(parents=True)
     sandbox = SeatbeltSandbox.__new__(SeatbeltSandbox)
-    sandbox._discover_ide_sockets = list
     spec = ExecutionSpec(
         agent_cmd=["claude"],
         final_binds=[_bind(home)],

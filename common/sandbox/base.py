@@ -83,6 +83,43 @@ _GIT_PROTECTED_ENTRIES: tuple[str, ...] = ("hooks", "config", "config.worktree")
 _GIT_WORKTREE_PROTECTED_ENTRIES: tuple[str, ...] = ("commondir", "config.worktree", "gitdir")
 
 
+def pre_commit_cache(host_home: Path) -> Path | None:
+    """The host's pre-commit cache, when it exists: the hook environments pre-commit runs on the host.
+
+    The sandbox needs it writable (`pre-commit run` installs what it misses), but a hook
+    environment the agent rewrote there would later run on the host, outside the sandbox, at the
+    user's next commit. The backends give the sandbox a copy it may change and lose.
+    """
+    if home := os.environ.get("PRE_COMMIT_HOME"):
+        path = Path(home)
+    elif xdg := os.environ.get("XDG_CACHE_HOME"):
+        path = Path(xdg) / "pre-commit"
+    else:
+        path = host_home / ".cache" / "pre-commit"
+    return path if path.is_dir() else None
+
+
+def shielded_pre_commit_cache(host_home: Path, writable: Iterable[Path]) -> Path | None:
+    """The host's pre-commit cache when the sandbox could write it through a writable folder."""
+    cache = pre_commit_cache(host_home)
+    if cache is None or not any(cache.is_relative_to(d) for d in writable):
+        return None
+    return cache
+
+
+def seed_pre_commit_home(cache: Path, home: Path) -> Path:
+    """Make `home` a pre-commit cache of its own that still uses the environments of `cache`.
+
+    pre-commit finds a hook's environment through its database, which holds absolute paths:
+    a copy of it alone reuses every environment of `cache`, read-only, and what pre-commit
+    installs next goes to `home`.
+    """
+    home.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        shutil.copy2(cache / "db.db", home / "db.db")
+    return home
+
+
 def _worktree_outside_binds(admin_dir: Path, writable_roots: list[Path]) -> bool:
     """Tell whether a live worktree's folder lies outside every writable bind.
 
