@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -327,13 +328,57 @@ def test_connect_upstream_falls_back_to_secondary_family(monkeypatch: pytest.Mon
             (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
         ]
         monkeypatch.setattr(netproxy.socket, "getaddrinfo", lambda *_a, **_kw: fake_infos)
-        conn = netproxy._connect_upstream("dual.example", port, timeout=3.0)
+        # A `.localhost` name: any other name resolving to the loopback is refused (see below).
+        conn = netproxy._connect_upstream("dual.localhost", port, timeout=3.0)
         try:
             assert conn.family == socket.AF_INET
             peer, _ = server.accept()
             peer.close()
         finally:
             conn.close()
+
+
+def test_connect_upstream_refuses_a_name_resolving_to_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An allowed name pointing at 127.0.0.1 or the cloud metadata address must not reach the host's services."""
+    for address in ("127.0.0.1", "169.254.169.254", "0.0.0.0", "::1"):  # noqa: S104 - an address refused, not bound
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        infos = [(family, socket.SOCK_STREAM, 0, "", (address, 443))]
+        monkeypatch.setattr(netproxy.socket, "getaddrinfo", lambda *_a, _i=infos, **_kw: _i)
+        with pytest.raises(OSError, match="no outside address"):
+            netproxy._connect_upstream("rebind.example", 443, timeout=1.0)
+
+
+@pytest.mark.parametrize(
+    ("host", "valid"),
+    [
+        ("api.github.com", True),
+        ("my_host-1.example", True),
+        ("10.0.0.1", True),
+        ("::1", True),
+        ("evil\x1b]0;x\x07.com", False),
+        ('a" & do shell script "id', False),
+        ("a\r\nX-Injected: 1", False),
+        ("[odev] Allow?", False),
+        ("", False),
+        ("a" * 254, False),
+    ],
+)
+def test_only_plain_host_names_reach_a_prompt(host: str, valid: bool) -> None:
+    assert netproxy.valid_host(host) is valid
+
+
+def test_macos_prompt_passes_the_host_as_an_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.setattr(netproxy.shutil, "which", lambda _name: "/usr/bin/osascript")
+    monkeypatch.setattr(
+        netproxy.subprocess,
+        "run",
+        lambda argv, **_kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0, stdout="", stderr=""),
+    )
+    netproxy._prompt_osascript('x" & do shell script "id', 443, "perso", 5)
+    script, text = seen[0][2], seen[0][3]
+    assert "do shell script" not in script
+    assert text.startswith('odev ai (perso) wants to connect to x"')
 
 
 def test_connect_error_returns_502_and_records_error_event(runtime_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:

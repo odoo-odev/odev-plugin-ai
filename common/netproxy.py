@@ -300,11 +300,50 @@ def _dial_candidates(
     return None, last_err
 
 
+_HOST_NAME = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_.-]{0,252})")
+"""A host name as the sandbox may ask for one: what DNS names are made of, nothing a prompt could render."""
+
+
+def _ip_literal(host: str) -> bool:
+    """Return whether ``host`` is an IP address rather than a name."""
+    try:
+        ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    return True
+
+
+def valid_host(host: str) -> bool:
+    """Return whether ``host``, read from a request the sandbox sent, is a plain name or address.
+
+    It is shown in prompts (a terminal, a tmux popup, a macOS dialog) and written in headers:
+    escape sequences, quotes or line breaks there would let the agent forge them.
+    """
+    return bool(_HOST_NAME.fullmatch(host)) or _ip_literal(host)
+
+
+def _host_local(address: str) -> bool:
+    """Return whether ``address`` is the host itself or its link (loopback, link-local, cloud metadata...)."""
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
+
+
 def _connect_upstream(host: str, port: int, timeout: float = 15.0) -> socket.socket:
-    """Connect to ``(host, port)`` with Happy Eyeballs so a stalled IPv6 route falls back to IPv4 fast."""
+    """Connect to ``(host, port)`` with Happy Eyeballs so a stalled IPv6 route falls back to IPv4 fast.
+
+    A name allowed for the outside that resolves to the host itself (DNS rebinding, a name the
+    agent controls) would reach the services listening on the host's loopback: such addresses
+    are dropped. An address the user allowed as such, or ``localhost``, is used as asked.
+    """
     infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    name = host.lower().rstrip(".")
+    if not _ip_literal(host) and name != "localhost" and not name.endswith(".localhost"):
+        infos = [info for info in infos if not _host_local(info[4][0])]
     if not infos:
-        raise OSError(f"getaddrinfo returned no addresses for {host}:{port}")
+        raise OSError(f"getaddrinfo returned no outside address for {host}:{port}")
     first_family = infos[0][0]
     primary = [info for info in infos if info[0] == first_family]
     secondary = [info for info in infos if info[0] != first_family]
@@ -501,6 +540,14 @@ def _relay_response(upstream: socket.socket, client: socket.socket, head_only: b
     if head_only or status in (204, 304):
         return
     _copy_body(reader, {n.lower(): v for n, v in headers}, client, until_eof=True)
+
+
+def _bad_request(sock: socket.socket) -> None:
+    """Answer a request whose target is no host name or address, and close."""
+    with contextlib.suppress(OSError):
+        sock.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    with contextlib.suppress(OSError):
+        sock.close()
 
 
 def _refuse(sock: socket.socket, host: str, why: str) -> None:
@@ -877,16 +924,19 @@ def _prompt_osascript(host: str, port: int, profile: str, timeout: float) -> str
     """Ask the user with a macOS dialog."""
     label = f" ({profile})" if profile else ""
     text = f"odev ai{label} wants to connect to {host}:{port}."
+    # The text is an argument, never part of the script: a quote in it cannot end the string.
     script = (
-        f'display dialog "{text}" with title "odev ai network" '
-        f'buttons {{"Deny", "Once", "Session"}} default button "Deny" giving up after {int(timeout)}'
+        "on run argv\n"
+        'display dialog (item 1 of argv) with title "odev ai network" '
+        f'buttons {{"Deny", "Once", "Session"}} default button "Deny" giving up after {int(timeout)}\n'
+        "end run"
     )
     binary = shutil.which("osascript")
     if not binary:
         return "deny"
     try:
         res = subprocess.run(  # noqa: S603 - fixed system binary
-            [binary, "-e", script], capture_output=True, text=True, timeout=timeout + 2, check=False
+            [binary, "-e", script, text], capture_output=True, text=True, timeout=timeout + 2, check=False
         )
     except (OSError, subprocess.SubprocessError):
         return "deny"
@@ -1612,7 +1662,11 @@ class NetSession:
 
     def _connect(self, client: socket.socket, target: str, rest: bytes) -> None:
         host, _, port_text = target.rpartition(":")
-        host, port = host.strip("[]"), int(port_text or 443)
+        host = host.strip("[]")
+        if not valid_host(host) or not port_text.isdigit():
+            _bad_request(client)
+            return
+        port = int(port_text)
         allowed, why = self._authorize(host, port)
         if not allowed:
             _refuse(client, host, why)
@@ -1652,7 +1706,13 @@ class NetSession:
 
         method, target, version = request_line.split(" ", 2)
         url = urlsplit(target)
-        host, port = url.hostname or "", url.port or 80
+        try:
+            host, port = url.hostname or "", url.port or 80
+        except ValueError:
+            host, port = "", 0
+        if not valid_host(host):
+            _bad_request(client)
+            return
         allowed, why = self._authorize(host, port)
         if not allowed:
             _refuse(client, host, why)
