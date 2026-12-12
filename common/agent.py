@@ -368,12 +368,14 @@ class AgentCLI(OdevFrameworkMixin):
 
     def _start_net_session(self, cwd: str) -> NetSession | None:
         """Start the proxy the sandbox reaches the internet through, when `ai.net_filter` is on or audit."""
-        mode = self.config.ai.net_filter
+        # `--net-filter` for this run, else the setting.
+        chosen = getattr(self, "net_filter", None)
+        mode = chosen or self.config.ai.net_filter
         if mode not in ("on", "audit"):
             return None
         if not sys.platform.startswith("linux"):
             # On by default: only a filter the user asked for is worth a warning where it cannot run.
-            if self.config.ai.get("net_filter", None):
+            if chosen or self.config.ai.get("net_filter", None):
                 logger.warning("ai.net_filter is only supported on Linux for now: the sandbox keeps the network.")
             return None
         repo_path = getattr(getattr(self.config, "odev", None), "repo_path", None)

@@ -105,6 +105,7 @@ These options are shared by every AI command above (and by the commands that oth
 | `-E`, `--edit` | Open the prompt in `$EDITOR` before sending it; save it empty to abort the run. |
 | `-d`, `--dirs <dirs>` | Comma-separated list of extra directories to mount read-write in the sandbox. |
 | `--clipboard <dir>` | An empty folder Odesk relays the images you paste through (Linux): the agent reads those images, and nothing else of your clipboard. |
+| `--net-filter <on\|audit\|off>` | The network filter for this run only (Linux), over `ai.net_filter`: Odesk sets it from its New conversation window. |
 | `--ro-dirs <dirs>` | Comma-separated list of extra directories the sandbox reads but cannot change (a tool a later session runs, references). |
 | `--sandbox` | Force the agent to run in a throwaway playground instead of the current directory. |
 | `-V`, `--version <version>` | Launch the agent in the worktree of a specific Odoo version (e.g. `17.0`, `saas-17.2`, `master`) instead of a database's repository. The worktree is created and updated automatically, and the version's own skills are loaded. |

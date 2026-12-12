@@ -24,8 +24,8 @@ from odev.common.odoobin import OdoobinProcess
 from odev.common.version import OdooVersion
 
 from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
-from odev.plugins.odev_plugin_ai.common.clipboard import ClipboardFolderError, prepare_clipboard
 from odev.plugins.odev_plugin_ai.common.agents_md import ensure_agents_md, ensure_sandbox_md
+from odev.plugins.odev_plugin_ai.common.clipboard import ClipboardFolderError, prepare_clipboard
 from odev.plugins.odev_plugin_ai.common.handlers.base import find_agent
 from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
 from odev.plugins.odev_plugin_ai.common.sandbox.base import (
@@ -257,6 +257,13 @@ class AICommandMixin:
         description="""An empty folder Odesk relays the images the user pastes through (Linux): odev puts
         xclip, wl-paste and xsel stand-ins in it that serve only those images, read-only in the sandbox.""",
         default=None,
+    )
+    net_filter = args.String(
+        aliases=["--net-filter"],
+        description="""The network filter for this run only (Linux): `on` asks before any host outside the allowed
+        ones, `off` gives the sandbox the network unfiltered. Defaults to `ai.net_filter`.""",
+        default=None,
+        choices=["on", "audit", "off"],
     )
     ro_dirs = args.List(
         aliases=["--ro-dirs"],
@@ -790,6 +797,8 @@ class AICommandMixin:
             return False
 
         agent = self.get_ai_agent()
+        if getattr(self.args, "net_filter", None):
+            agent.net_filter = self.args.net_filter
         if clipboard is not None:
             agent.clipboard = clipboard
             extra_ro_bind_dirs.append(str(clipboard))
