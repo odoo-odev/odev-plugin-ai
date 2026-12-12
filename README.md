@@ -239,7 +239,11 @@ gets the placeholder through a `gh` config of the session rather than `GH_TOKEN`
 its sandbox). The token is chosen by the organisation of the
 repository the request targets (`api:<org>`, from its path or, for GraphQL, from the owner it names), else of the latest
 request that named one (`gh pr create` names the repository, then creates the pull request by its id only), then by the
-organisation of the working folder, the profile (`api:<profile>`) and finally the default one (`api`). Create it as a fine-grained personal access token
+organisation of the working folder, the profile (`api:<profile>`) and finally the default one (`api`). A token other
+than the working folder's is asked about first, as a host is (`github.com/<org>`, refused when nobody answers): an agent
+misled by a task or a page cannot use the token of another client's organisation unseen. A request whose path could
+point elsewhere than it reads (`..`, encoded dots or slashes) or a GraphQL request naming several owners gets no other
+organisation's token. Create it as a fine-grained personal access token
 (<https://github.com/settings/personal-access-tokens/new>) with the organisation as resource owner, a short
 expiration, only the repositories the agent works on, and only these permissions: Contents (read-only), Pull requests
 (read and write), Actions (read-only) and Commit statuses (read-only). Avoid classic tokens: they reach every

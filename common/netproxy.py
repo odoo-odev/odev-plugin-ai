@@ -115,6 +115,22 @@ def detect_github_org(cwd: str | Path, repo_path: str | Path | None = None) -> s
     return None
 
 
+_GITHUB_ORG = re.compile(r"[a-z0-9][a-z0-9-]{0,38}")
+"""A GitHub owner: what an organisation's name can be, and all that is shown in a prompt."""
+
+_AMBIGUOUS_PATH = re.compile(r"%(?:2e|2f|5c|25)|\\", re.IGNORECASE)
+
+
+def github_path_is_ambiguous(target: str) -> bool:
+    """Whether a GitHub request path could reach another owner than the one it shows.
+
+    ``/repos/odoo-ps/../other/x`` reads as ``odoo-ps`` here, and may be ``other`` once GitHub has
+    resolved it: the token of the wrong organisation would go along. No client sends these.
+    """
+    path = target.split("?", 1)[0]
+    return bool(_AMBIGUOUS_PATH.search(path)) or any(part in (".", "..") for part in path.split("/"))
+
+
 def github_org_from_request(host: str, target: str) -> str | None:
     """Extract the GitHub organisation/owner from an HTTP request path, or None when global."""
     parts = [p for p in target.split("?", 1)[0].strip("/").split("/") if p]
@@ -136,8 +152,18 @@ def github_org_from_request(host: str, target: str) -> str | None:
 GRAPHQL_BODY_MAX = 1 << 20
 """Largest GraphQL request read whole to find its organisation: bigger ones go through as they come."""
 
-_GRAPHQL_OWNER_RE = re.compile(r'\b(?:owner|repositoryOwner)\s*:\s*"([A-Za-z0-9][A-Za-z0-9-]*)"')
-_GRAPHQL_OWNER_KEYS = ("owner", "repositoryOwner", "org", "organization")
+_GRAPHQL_OWNER_RE = re.compile(r'\b(?:owner|repositoryOwner|login)\s*:\s*"([A-Za-z0-9][A-Za-z0-9-]*)"')
+_GRAPHQL_OWNER_KEYS = ("owner", "repositoryOwner", "org", "organization", "login")
+
+
+def _graphql_variable_owners(value: object) -> set[str]:
+    """Every owner named in GraphQL variables, nested ones included (``{"input": {"owner": ...}}``)."""
+    if isinstance(value, list):
+        return set().union(*(_graphql_variable_owners(v) for v in value))
+    if not isinstance(value, dict):
+        return set()
+    found = {v.lower() for k, v in value.items() if k in _GRAPHQL_OWNER_KEYS and isinstance(v, str) and v}
+    return found.union(*(_graphql_variable_owners(v) for v in value.values()))
 
 
 def github_org_from_graphql(body: bytes) -> str | None:
@@ -145,6 +171,8 @@ def github_org_from_graphql(body: bytes) -> str | None:
 
     `gh` names the repository by owner and name (``gh pr create -R odoo-odev/odev`` sends
     ``{"owner": "odoo-odev", ...}``); a mutation naming it only by node id gives nothing here.
+    A request naming several owners gives nothing either: whichever was picked, the others
+    would be reached with its token.
     """
     try:
         data = json.loads(body)
@@ -152,15 +180,10 @@ def github_org_from_graphql(body: bytes) -> str | None:
         return None
     if not isinstance(data, dict):
         return None
-    variables = data.get("variables")
-    if isinstance(variables, dict):
-        for key in _GRAPHQL_OWNER_KEYS:
-            if isinstance(value := variables.get(key), str) and value:
-                return value.lower()
-    query = data.get("query")
-    if isinstance(query, str) and (match := _GRAPHQL_OWNER_RE.search(query)):
-        return match.group(1).lower()
-    return None
+    owners = _graphql_variable_owners(data.get("variables"))
+    if isinstance(query := data.get("query"), str):
+        owners |= {m.lower() for m in _GRAPHQL_OWNER_RE.findall(query)}
+    return owners.pop() if len(owners) == 1 else None
 
 
 def _read_graphql_body(reader: _Reader, fields: dict[str, str]) -> bytes | None:
@@ -1326,6 +1349,7 @@ class NetSession:
         on_always: Callable[[str], None],
         on_remove_always: Callable[[str], None] | None = None,
         github_token_for_org: Callable[[str | None], str | None] | None = None,
+        github_home_org: str | None = None,
         audit: bool = False,
         interactive: bool = True,
         prompter: Prompter | None = None,
@@ -1337,9 +1361,12 @@ class NetSession:
         self.on_remove_always = on_remove_always
         self.github_token = github_token
         self.github_token_for_org = github_token_for_org
-        # The organisation of the latest GitHub request that named one: a request that names
-        # none (`gh`'s GraphQL mutations, `/user`) most likely follows it.
+        # The organisation of the folder: its token goes along without asking.
+        self.github_home_org = github_home_org.lower() if github_home_org else None
+        # The organisation of the latest GitHub request that named one, once allowed: a request
+        # that names none (`gh`'s GraphQL mutations, `/user`) most likely follows it.
         self.last_github_org: str | None = None
+        self._org_lock = threading.Lock()
         self.audit = audit
         self.interactive = interactive
         self.prompter = prompter
@@ -1737,13 +1764,41 @@ class NetSession:
         upstream.sendall(_join_head(f"{method} {path} {version}", [*kept, ("Connection", "close")]) + rest)
         _splice(client, upstream)
 
-    def _request_org(self, host: str, target: str, body: bytes | None) -> str | None:
-        """The organisation whose token a GitHub request gets: from its path, its GraphQL body, else the last one seen."""
+    def _request_org(self, host: str, target: str, body: bytes | None) -> tuple[str | None, bool]:
+        """The organisation whose token a GitHub request gets, and whether it may have it.
+
+        From its path or its GraphQL body, else the last one allowed. The token of another
+        organisation than the folder's is asked about first, as a host is: a task or a page the
+        agent read must not get it to use, unseen, the token of another client's organisation.
+        """
         org = github_org_from_request(host, target) or (github_org_from_graphql(body) if body else None)
-        if org:
+        if not org:
+            with self._org_lock:
+                return self.last_github_org, True
+        if not self._github_org_allowed(org):
+            return org, False
+        with self._org_lock:
             self.last_github_org = org
-            return org
-        return self.last_github_org
+        return org, True
+
+    def _github_org_allowed(self, org: str) -> bool:
+        """Whether the token for ``org`` may go along: the folder's own token, or the user said yes."""
+        if not self.github_token_for_org or self.github_token_for_org(org) == self.github_token_for_org(
+            self.github_home_org
+        ):
+            return True
+        if not _GITHUB_ORG.fullmatch(org):
+            return False
+        allowed, _why = self._authorize(f"github.com/{org}", 443)
+        return allowed
+
+    def _refuse_github(self, tls: ssl.SSLSocket, host: str, org: str | None, request_line: str) -> None:
+        """Answer 403 to a GitHub request whose organisation's token was refused, or whose path is ambiguous."""
+        self._log(f"github {host} refused: {request_line.rsplit(' ', 1)[0]}")
+        self._record_event("deny", host, 443, f"github {org or 'path'}")
+        with contextlib.suppress(OSError):
+            tls.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            tls.close()
 
     def _github(self, client: socket.socket, host: str) -> None:
         """Open the client's TLS, swap the placeholder of its request for the org/profile token, send it to GitHub."""
@@ -1769,7 +1824,11 @@ class NetSession:
             except (EOFError, OSError):
                 tls.close()
                 return
-        org = self._request_org(host, parts[1] if len(parts) >= 2 else "", body)  # noqa: PLR2004
+        target = parts[1] if len(parts) >= 2 else ""  # noqa: PLR2004
+        org, allowed = (None, False) if github_path_is_ambiguous(target) else self._request_org(host, target, body)
+        if not allowed:
+            self._refuse_github(tls, host, org, request_line)
+            return
         token = (self.github_token_for_org(org) if self.github_token_for_org else None) or self.github_token
         # Kept alive towards GitHub so that it frames its answer (a length or chunks):
         # with Connection: close it may end the body by closing, and not close.

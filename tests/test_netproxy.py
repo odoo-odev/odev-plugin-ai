@@ -441,6 +441,12 @@ def test_only_the_placeholder_is_swapped_for_the_token(host: str, sent: str | No
         # A mutation naming the repository by its node id, a viewer query, or no JSON: nothing.
         (b'{"query":"mutation CreatePR {...}","variables":{"input":{"repositoryId":"R_kgDO"}}}', None),
         (b'{"query":"{ viewer { login } }"}', None),
+        # Several owners: none of them, or the others would get the first one's token.
+        (
+            b'{"query":"{ a: repository(owner: \\"odoo-ps\\", name: \\"x\\") { id } }","variables":{"owner":"odoo"}}',
+            None,
+        ),
+        (b'{"variables":{"input":{"owner":"Odoo"}}}', "odoo"),
         (b"not json", None),
         (b"[1]", None),
     ],
@@ -453,14 +459,86 @@ def test_a_request_without_an_org_gets_the_last_one_seen(runtime_dir: Path) -> N
     """Gh pr create asks the repository by owner, then creates the pull request by node id only."""
     session = _github_session()
     try:
-        assert session._request_org("api.github.com", "/user", None) is None
+        assert session._request_org("api.github.com", "/user", None) == (None, True)
         owner = b'{"variables":{"owner":"odoo-odev","name":"odev"}}'
-        assert session._request_org("api.github.com", "/graphql", owner) == "odoo-odev"
-        assert session._request_org("api.github.com", "/graphql", b'{"variables":{"input":{}}}') == "odoo-odev"
-        assert session._request_org("api.github.com", "/repos/odoo-ps/x/pulls", None) == "odoo-ps"
-        assert session._request_org("api.github.com", "/user", None) == "odoo-ps"
+        assert session._request_org("api.github.com", "/graphql", owner) == ("odoo-odev", True)
+        assert session._request_org("api.github.com", "/graphql", b'{"variables":{"input":{}}}') == ("odoo-odev", True)
+        assert session._request_org("api.github.com", "/repos/odoo-ps/x/pulls", None) == ("odoo-ps", True)
+        assert session._request_org("api.github.com", "/user", None) == ("odoo-ps", True)
     finally:
         session.stop()
+
+
+def _org_tokens_session(answer: str | None, asked: list[str]) -> netproxy.NetSession:
+    """A session in odoo-ps's folder, with a token of its own for the odoo organisation."""
+    tokens = {"odoo-ps": "ps-token", "odoo": "odoo-token"}
+
+    def prompter(host: str, _port: int, _profile: str, _timeout: float) -> str:
+        asked.append(host)
+        return answer or "deny"
+
+    return netproxy.NetSession(
+        profile="",
+        allow=[],
+        deny=[],
+        github_token="ps-token",  # noqa: S106 - a test token
+        github_token_for_org=lambda org: tokens.get(org or "odoo-ps", "ps-token"),
+        github_home_org="odoo-ps",
+        cwd="/w",
+        on_always=print,
+        interactive=answer is not None,
+        prompter=prompter if answer else None,
+    )
+
+
+def test_another_organisations_token_is_asked_about_once(runtime_dir: Path) -> None:
+    asked: list[str] = []
+    session = _org_tokens_session("session", asked)
+    try:
+        assert session._request_org("api.github.com", "/repos/odoo-ps/x/pulls", None) == ("odoo-ps", True)
+        assert session._request_org("api.github.com", "/repos/someone/x", None) == ("someone", True)
+        assert asked == []
+        assert session._request_org("api.github.com", "/repos/odoo/odoo/pulls", None) == ("odoo", True)
+        assert session._request_org("api.github.com", "/repos/odoo/enterprise", None) == ("odoo", True)
+        assert asked == ["github.com/odoo"]
+    finally:
+        session.stop()
+
+
+def test_a_refused_organisation_is_not_the_last_one_seen(runtime_dir: Path) -> None:
+    """Refused, its token must not come back with the next request that names no organisation."""
+    asked: list[str] = []
+    session = _org_tokens_session("deny", asked)
+    try:
+        session._request_org("api.github.com", "/repos/odoo-ps/x", None)
+        assert session._request_org("api.github.com", "/repos/odoo/odoo", None) == ("odoo", False)
+        assert session._request_org("api.github.com", "/graphql", b'{"variables":{"input":{}}}') == ("odoo-ps", True)
+    finally:
+        session.stop()
+
+
+def test_another_organisations_token_is_refused_with_nobody_to_ask(runtime_dir: Path) -> None:
+    session = _org_tokens_session(None, [])
+    try:
+        assert session._request_org("api.github.com", "/repos/odoo/odoo", None) == ("odoo", False)
+    finally:
+        session.stop()
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("/repos/odoo-ps/x/pulls?state=open", False),
+        ("/repos/odoo-ps/../odoo/odoo", True),
+        ("/repos/odoo-ps/%2e%2e/odoo/odoo", True),
+        ("/repos/odoo-ps%2Fx/../odoo", True),
+        ("/repos/./odoo/odoo", True),
+        ("/repos/odoo-ps\\x", True),
+        ("/search/code?q=a/../b", False),
+    ],
+)
+def test_github_path_is_ambiguous(target: str, expected: bool) -> None:
+    assert netproxy.github_path_is_ambiguous(target) is expected
 
 
 class _FakeSock:

@@ -389,6 +389,7 @@ class AgentCLI(OdevFrameworkMixin):
             deny=self.config.ai.net_patterns("deny", profile),
             github_token=token,
             github_token_for_org=token_for_org,
+            github_home_org=cwd_org,
             cwd=cwd,
             on_always=lambda host: self.config.ai.add_net_allow(host, profile),
             on_remove_always=lambda host: self.config.ai.remove_net_allow(host, profile),
