@@ -14,6 +14,13 @@ DEFAULT_NET_ALLOW = tuple(
 )
 """Hosts every profile reaches without asking, unless ``ai.net_allow`` says otherwise."""
 
+RETIRED_NET_ALLOW = {
+    "*.googleapis.com": tuple(h for h in DEFAULT_NET_ALLOW if h.endswith(".googleapis.com")),
+    "*.googleusercontent.com": (),
+}
+"""Former defaults, written to every config on its first run, and what replaces them: all of
+Google's APIs let an agent send files out (Cloud Storage, Drive), only Gemini's are needed."""
+
 
 class AiSection(Section):
     _name = "ai"
@@ -165,7 +172,15 @@ class AiSection(Section):
     @property
     def net_allow(self) -> str:
         """Hosts every profile reaches without asking, comma-separated (`*.odoo.com` allowed)."""
-        return self.get("net_allow", ",".join(DEFAULT_NET_ALLOW))
+        value = self.get("net_allow", ",".join(DEFAULT_NET_ALLOW))
+        items = [p.strip() for p in value.split(",") if p.strip()]
+        if not any(p in RETIRED_NET_ALLOW for p in items):
+            return value
+        kept = [p for p in items if p not in RETIRED_NET_ALLOW]
+        kept += [h for p in items for h in RETIRED_NET_ALLOW.get(p, ()) if h not in kept]
+        value = ",".join(dict.fromkeys(kept))
+        self.set("net_allow", value)
+        return value
 
     @net_allow.setter
     def net_allow(self, value: str):

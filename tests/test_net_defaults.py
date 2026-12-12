@@ -1,6 +1,6 @@
 """The default allowed hosts are read from `net_allow_defaults.txt`, which Odesk reads too."""
 
-from odev.plugins.odev_plugin_ai.config import DEFAULT_NET_ALLOW, AiSection
+from odev.plugins.odev_plugin_ai.config import DEFAULT_NET_ALLOW, RETIRED_NET_ALLOW, AiSection
 
 
 def test_defaults_are_hosts_only():
@@ -40,3 +40,22 @@ def test_removing_a_host_without_a_profile_edits_the_shared_list():
     AiSection.remove_net_allow(store, "github.com", None)
 
     assert store.values == {"net_allow": "pypi.org"}
+
+
+def test_all_of_googles_apis_are_no_longer_allowed_unasked():
+    """Cloud Storage or Drive would let an agent send files out: only Gemini's APIs stay."""
+    assert not set(RETIRED_NET_ALLOW) & set(DEFAULT_NET_ALLOW)
+    assert "generativelanguage.googleapis.com" in DEFAULT_NET_ALLOW
+
+
+def test_a_config_written_with_the_former_defaults_loses_them():
+    store = _Store({"net_allow": "github.com,*.googleapis.com,*.gstatic.com,*.googleusercontent.com,odoo.com"})
+
+    value = AiSection.net_allow.fget(store)
+
+    items = value.split(",")
+    assert "*.googleapis.com" not in items and "*.googleusercontent.com" not in items
+    assert items[:3] == ["github.com", "*.gstatic.com", "odoo.com"]
+    assert "generativelanguage.googleapis.com" in items
+    assert store.values["net_allow"] == value
+    assert AiSection.net_allow.fget(store) == value

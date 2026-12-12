@@ -231,6 +231,8 @@ gives the sandbox the network back, unfiltered.
 The default hosts (agents, GitHub, package registries) are listed in `net_allow_defaults.txt`. odev writes them to
 `ai.net_allow` on its first run, so hosts added to that file later do not reach an existing config on their own: Odesk
 shows the missing ones and restores them with its Sync button, or add them with `odev config ai.net_allow`.
+Google's APIs are reduced to Gemini's and Antigravity's (`*.googleapis.com` and `*.googleusercontent.com` are no longer
+allowed unasked: Cloud Storage or Drive would let an agent send files out); a config that still lists them loses them.
 
 When `gh` is installed, the proxy also holds the GitHub token: the sandbox only sees a placeholder, and the proxy swaps
 it for the real token on requests to `github.com` and `api.github.com`. Only the placeholder is swapped: a request

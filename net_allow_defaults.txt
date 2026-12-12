@@ -13,9 +13,14 @@ github.com
 *.githubusercontent.com
 githubcopilot.com
 *.githubcopilot.com
-*.googleapis.com
+# Gemini and Antigravity: the model, the coding assistant and the sign-in. Not all of Google's
+# APIs: Cloud Storage or Drive would let an agent send files out unasked.
+generativelanguage.googleapis.com
+cloudcode-pa.googleapis.com
+daily-cloudcode-pa.googleapis.com
+oauth2.googleapis.com
+www.googleapis.com
 *.gstatic.com
-*.googleusercontent.com
 pypi.org
 files.pythonhosted.org
 registry.npmjs.org
