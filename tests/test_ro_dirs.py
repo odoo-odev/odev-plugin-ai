@@ -23,8 +23,9 @@ def test_ro_dirs_are_scanned_and_mounted_read_only(monkeypatch: pytest.MonkeyPat
     command._ensure_no_secrets = no_secrets
     command.odev = SimpleNamespace()
     monkeypatch.setattr(mixins, "prefetch_git_entries", lambda paths: seen.setdefault("prefetched", list(paths)))
-    monkeypatch.setattr(mixins, "writable_infrastructure", lambda odev: [])
 
     assert command.run_ai_agent("hi") is False
     assert seen["scanned"] == ["/work/extra", "/kit"]
-    assert "/kit" in seen["prefetched"]
+    # Read-only: no repository there to protect, nothing to look for.
+    assert seen["prefetched"][-1] == "/work/extra"
+    assert "/kit" not in seen["prefetched"]

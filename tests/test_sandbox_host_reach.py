@@ -106,7 +106,6 @@ def test_seatbelt_keeps_the_pre_commit_cache_unwritable(monkeypatch: pytest.Monk
         agent_cmd=["claude"],
         final_binds=[],
         agent_dirs=[home / ".cache"],
-        agent_files=[],
         env={},
         secrets=[],
         cwd=str(tmp_path),

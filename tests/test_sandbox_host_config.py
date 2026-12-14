@@ -64,7 +64,6 @@ def test_seatbelt_denies_writes_to_the_global_git_config(tmp_path: Path) -> None
         agent_cmd=["claude"],
         final_binds=[],
         agent_dirs=[home / ".claude"],
-        agent_files=[],
         env={},
         secrets=[],
         cwd=str(tmp_path),

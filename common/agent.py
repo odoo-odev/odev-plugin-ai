@@ -88,38 +88,39 @@ class AgentCLI(OdevFrameworkMixin):
             headless=headless,
         )
 
-    def _get_agent_setup(
+    def _get_agent_setup(  # noqa: PLR0913 - the run's context, all of it used
         self,
         prompt: str | None,
         resume: str | None,
         all_candidate_paths: list[str],
         host_home: Path,
+        cwd: str,
         mcp_server_names: tuple[str, ...] = (),
-    ) -> tuple[list[str], list[Path], list[Path]]:
-        """Determine agent-specific command, directories, and files to mount."""
-        agent_dirs = [
-            host_home / ".cache",
-            host_home / ".config" / "rtk",
-            host_home / ".claude",
+    ) -> tuple[list[str], dict[str, list[Path]]]:
+        """Return the agent's command, and the folders of the home it sees, by how it sees them.
+
+        ``rw``: where it keeps its conversations, plain data. ``ro``: what it reads only, the
+        instructions and skills the host's agents trust. ``overlay``: caches and toolchains it
+        may change in a throwaway layer, as shells and tools on the host run what they hold.
+        Its config folders are none of them: it gets a copy (see `Sandbox._prepare_agent_config`).
+        """
+        ro = [
             host_home / ".agents",
-            host_home / ".antigravity",
             # Skills are symlinked into the agents' config dirs from these clones: mount the
             # built-in repository and every extra one configured, or their links break inside.
+            # Read-only: odev runs git in them on the host.
             skills_clone_path(self.odev),
             *(skills_clone_path(self.odev, repo) for repo in extra_skill_repositories(self.odev.config)),
         ]
-        # ~/.gitconfig is not one of them: git on the host runs what it names (core.sshCommand,
+        overlay = [
+            host_home / ".cache",
+            host_home / ".config" / "rtk",
+            # Node.js managers: new shells on the host source what they hold.
+            *(host_home / d for d in (".nvm", ".n", ".asdf") if (host_home / d).exists()),
+        ]
+        rw = [host_home / d for d in self.handler.get_session_dirs(cwd)]
+        # ~/.gitconfig is not among them: git on the host runs what it names (core.sshCommand,
         # core.pager, aliases…), so the sandbox reads it only (see the sandbox backends).
-        agent_files: list[Path] = []
-
-        agent_dirs.extend(host_home / d for d in self.handler.get_config_dirs())
-        agent_files.extend(host_home / f for f in self.handler.get_config_files())
-
-        # Node.js managers (NVM, n, asdf)
-        for node_dir in [".nvm", ".n", ".asdf"]:
-            p = host_home / node_dir
-            if p.exists():
-                agent_dirs.append(p)
 
         # The current directory's `.env` is not mounted on its own: in a working folder the agent
         # already sees it, scanned with the folder; outside one it would be handed unscanned.
@@ -134,12 +135,14 @@ class AgentCLI(OdevFrameworkMixin):
             yolo=self.yolo,
             mcp_server_names=mcp_server_names,
         )
-
-        # Deduplicate directories and files while preserving order
-        unique_dirs = list(dict.fromkeys(agent_dirs))
-        unique_files = list(dict.fromkeys(agent_files))
-
-        return agent_cmd, unique_dirs, unique_files
+        for d in rw:
+            # Bound from the host: a folder that is not there yet is made, or nothing is kept.
+            d.mkdir(parents=True, exist_ok=True)
+        return agent_cmd, {
+            "rw": list(dict.fromkeys(rw)),
+            "ro": list(dict.fromkeys(ro)),
+            "overlay": list(dict.fromkeys(overlay)),
+        }
 
     def _build_env(
         self,
@@ -302,8 +305,8 @@ class AgentCLI(OdevFrameworkMixin):
                 prompt, net, playground, final_binds, database, cwd, host_home
             )
 
-            agent_cmd, agent_dirs, agent_files = self._get_agent_setup(
-                prompt, resume, all_candidate_paths, host_home, command_servers
+            agent_cmd, agent_mounts = self._get_agent_setup(
+                prompt, resume, all_candidate_paths, host_home, cwd, command_servers
             )
 
             if not agent_cmd:
@@ -335,8 +338,10 @@ class AgentCLI(OdevFrameworkMixin):
             spec = ExecutionSpec(
                 agent_cmd=agent_cmd,
                 final_binds=final_binds,
-                agent_dirs=agent_dirs,
-                agent_files=agent_files,
+                agent_dirs=agent_mounts["rw"],
+                agent_ro_dirs=agent_mounts["ro"],
+                agent_overlay_dirs=agent_mounts["overlay"],
+                overlay_binds=sandbox_data["overlay_binds"],
                 env=env,
                 secrets=secrets,
                 cwd=cwd,
@@ -516,6 +521,11 @@ class AgentCLI(OdevFrameworkMixin):
                 "session ends. Never save there anything the user is meant to keep (a module, an "
                 "archive, an export, a report), even under a path that looks permanent such as "
                 "~/odoo/custom-addons."
+            )
+            lines.append(
+                "odev's shared worktrees and virtualenvs, the Odoo sources and ~/.cache keep your changes "
+                "for this session only (or are read-only): never leave work there. Your agent settings "
+                "are a copy, dropped at the end as well."
             )
         if cwd_kept or others:
             lines.append(

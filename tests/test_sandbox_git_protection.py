@@ -246,15 +246,19 @@ def test_bwrap_layers_git_protection_after_workspace_binds(tmp_path: Path) -> No
 
     sandbox = BwrapSandbox.__new__(BwrapSandbox)
     cmd: list[str] = []
-    sandbox._apply_final_bindings(
-        cmd=cmd,
-        agent_dirs=[],
-        agent_files=[],
+    spec = ExecutionSpec(
+        agent_cmd=["claude"],
         final_binds=[_bind(workspace)],
-        host_home=tmp_path / "home",
+        agent_dirs=[],
+        env={},
+        secrets=[],
+        cwd=str(workspace),
         playground=tmp_path / "playground",
         sandbox_tmp=tmp_path / "tmp",
+        proxy_dir=tmp_path / "pg",
+        pg_data_dir=tmp_path / "pgdata",
     )
+    sandbox._apply_final_bindings(cmd, spec, tmp_path / "home")
 
     ws_idx = cmd.index(str(workspace))
     git_idx = cmd.index(str(git_dir))
@@ -282,7 +286,6 @@ def test_seatbelt_denies_git_hooks_and_config_after_rw_allow(tmp_path: Path) -> 
         agent_cmd=["claude"],
         final_binds=[_bind(workspace)],
         agent_dirs=[],
-        agent_files=[],
         env={},
         secrets=[],
         cwd=str(workspace),
@@ -344,7 +347,6 @@ def test_seatbelt_secrets_stay_denied_under_a_writable_parent(tmp_path: Path) ->
         agent_cmd=["claude"],
         final_binds=[_bind(home)],
         agent_dirs=[],
-        agent_files=[],
         env={},
         secrets=[],
         cwd=str(home),

@@ -22,17 +22,14 @@ class AgyHandler(BaseAgentHandler):
     def get_config_dirs(self):
         return [".antigravity", ".config/antigravity", ".gemini", ".config/gemini"]
 
-    def get_persistent_dirs(self):
-        return [".antigravity", ".config/antigravity", ".gemini", ".config/gemini"]
+    def get_session_dirs(self, cwd: str) -> list[str]:
+        return [".gemini/antigravity-cli"]
 
-    def get_global_config_name(self):
-        return ".antigravity.json"
+    def get_login_files(self) -> list[str]:
+        return [".gemini/oauth_creds.json", ".gemini/google_accounts.json"]
 
     def get_config_files(self):
         return [".antigravity.json"]
-
-    def get_creds_files(self):
-        return ["antigravity-credentials.json", "gemini-credentials.json", "google_accounts.json", "oauth_creds.json"]
 
     def get_agent_config_rel_path(self):
         return ".antigravity"

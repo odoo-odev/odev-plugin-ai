@@ -31,7 +31,6 @@ from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
 from odev.plugins.odev_plugin_ai.common.sandbox.base import (
     forget_git_entries,
     prefetch_git_entries,
-    writable_infrastructure,
 )
 from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report
 from odev.plugins.odev_plugin_ai.common.skills import (
@@ -755,7 +754,7 @@ class AICommandMixin:
 
         # The search for the repositories to protect takes seconds: it runs while the secret
         # scan, the questions below and PostgreSQL take their own time.
-        prefetch_git_entries([*sandbox_dirs, *extra_dirs, *extra_ro_bind_dirs, *writable_infrastructure(self.odev)])
+        prefetch_git_entries([*sandbox_dirs, *extra_dirs])
 
         # The venv is picked from the version the developer named, then from the checkout
         # they are standing in - but only when no database is given, whose own version is

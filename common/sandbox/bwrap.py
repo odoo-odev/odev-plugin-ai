@@ -23,6 +23,7 @@ from .base import (
     Sandbox,
     collect_git_protection_binds,
     collect_protected_config_masks,
+    pre_commit_cache,
     seed_pre_commit_home,
     shielded_pre_commit_cache,
 )
@@ -347,23 +348,44 @@ class BwrapSandbox(Sandbox):
             ]
         )
 
-        # Only the approved database's filestore is exposed, and read-write so Odoo
-        # can still serve and store that database's attachments. Everything else
-        # under the Odoo data_dir stays ephemeral in the playground.
-        if odoo_filestore is not None:
-            cmd.extend(["--bind-try", str(odoo_filestore), str(odoo_filestore)])
+        # Only the approved database's filestore is exposed, the live one of the host: the
+        # agent works on a copy of the database, so what it adds or deletes there goes to a
+        # throwaway layer (read-only where bwrap cannot lay one: attachments are read, not
+        # added). Everything else under the Odoo data_dir stays ephemeral in the playground.
+        if odoo_filestore is not None and odoo_filestore.is_dir():
+            if _can_overlay(odoo_filestore):
+                cmd.extend(["--overlay-src", str(odoo_filestore), "--tmp-overlay", str(odoo_filestore)])
+            else:
+                cmd.extend(["--ro-bind", str(odoo_filestore), str(odoo_filestore)])
 
-    def _apply_final_bindings(  # noqa: PLR0913 - carries the full bind context, like its siblings
-        self,
-        cmd: list[str],
-        agent_dirs: list[Path],
-        agent_files: list[Path],
-        final_binds: list[tuple[Path, Path, bool, bool]],
-        host_home: Path,
-        playground: Path,
-        sandbox_tmp: Path,
-    ) -> None:
-        """Apply all final agent-specific and workspace bindings."""
+    def _apply_home_binds(self, cmd: list[str], spec: ExecutionSpec, host_home: Path, ensure_dst) -> None:
+        """Mount the agent's folders of the home: throwaway layers, read-only, then read-write."""
+        cache = host_home / ".cache"
+        for d in spec.agent_overlay_dirs:
+            if not d.is_dir():
+                continue
+            ensure_dst(d)
+            if _can_overlay(d):
+                cmd.extend(["--overlay-src", str(d), "--tmp-overlay", str(d)])
+            elif d != cache:
+                cmd.extend(["--ro-bind", str(d), str(d)])
+            # Without a throwaway layer, the cache stays the empty one of the temporary home:
+            # read-only, every tool writing to it would fail. pre-commit gets its own below.
+        if not (cache.is_dir() and _can_overlay(cache)):
+            if pre_commit := pre_commit_cache(host_home):
+                ensure_dst(pre_commit)
+            self._shield_pre_commit_cache(cmd, [cache], host_home, spec.sandbox_tmp)
+        for d in spec.agent_ro_dirs:
+            if d.is_dir():
+                ensure_dst(d)
+                cmd.extend(["--ro-bind", str(d), str(d)])
+        for d in spec.agent_dirs:
+            ensure_dst(d)
+            cmd.extend(["--bind-try", str(d), str(d)])
+
+    def _apply_final_bindings(self, cmd: list[str], spec: ExecutionSpec, host_home: Path) -> None:
+        """Apply the agent's folders of the home, then the workspace and infrastructure binds."""
+        playground = spec.playground
 
         def ensure_dst(dst, is_dir=True):
             try:
@@ -378,26 +400,23 @@ class BwrapSandbox(Sandbox):
             except Exception as e:  # noqa: BLE001 - bwrap creates what it can, a missing bind point is its problem
                 logger.debug(f"Could not pre-create destination path for {dst}: {e}")
 
-        for d in agent_dirs:
-            ensure_dst(d, is_dir=True)
-            cmd.extend(["--bind-try", str(d), str(d)])
-        self._shield_pre_commit_cache(cmd, agent_dirs, host_home, sandbox_tmp)
-        for f in agent_files:
-            if f.exists():
-                ensure_dst(f, is_dir=False)
-                cmd.extend(["--bind-try", str(f), str(f)])
+        self._apply_home_binds(cmd, spec, host_home, ensure_dst)
 
-        for src, dst, ro, _is_primary in final_binds:
+        overlays = set(spec.overlay_binds)
+        for src, dst, ro, _is_primary in spec.final_binds:
             ensure_dst(dst, is_dir=src.is_dir())
-            cmd.extend(["--ro-bind-try" if ro else "--bind-try", str(src), str(dst)])
+            if ro and src in overlays and src.is_dir() and _can_overlay(src):
+                cmd.extend(["--overlay-src", str(src), "--tmp-overlay", str(dst)])
+            else:
+                cmd.extend(["--ro-bind-try" if ro else "--bind-try", str(src), str(dst)])
 
         # Layer .git protection on top of all writable workspace binds so hooks and
         # repository configs cannot be altered to execute code outside the sandbox.
-        for src, dst, ro in collect_git_protection_binds(final_binds):
+        for src, dst, ro in collect_git_protection_binds(spec.final_binds):
             cmd.extend(["--ro-bind-try" if ro else "--bind-try", str(src), str(dst)])
 
         # Mask Odesk's own config/storage if any writable bind would expose it.
-        for masked_dst in collect_protected_config_masks(final_binds, host_home):
+        for masked_dst in collect_protected_config_masks(spec.final_binds, host_home):
             cmd.extend(["--tmpfs", str(masked_dst)])
 
     def _add_postgres_socket_binds(self, cmd: list[str], proxy_dir: Path) -> None:
@@ -492,9 +511,7 @@ class BwrapSandbox(Sandbox):
         if spec.pg_process is not None:
             self._add_postgres_socket_binds(cmd, spec.proxy_dir)
 
-        self._apply_final_bindings(
-            cmd, spec.agent_dirs, spec.agent_files, spec.final_binds, host_home, spec.playground, spec.sandbox_tmp
-        )
+        self._apply_final_bindings(cmd, spec, host_home)
         self._prepare_agent_config(
             spec.playground,
             # The working folders only (read-write, primary): trusting a folder also turns on
@@ -508,7 +525,9 @@ class BwrapSandbox(Sandbox):
         if not self._display_sandbox_warning(
             binds=spec.final_binds,
             agent_dirs=spec.agent_dirs,
-            agent_files=spec.agent_files,
+            agent_ro_dirs=spec.agent_ro_dirs,
+            agent_overlay_dirs=spec.agent_overlay_dirs,
+            overlay_binds=spec.overlay_binds,
             database=spec.database,
             db_user=spec.db_user,
             ephemeral_pg=spec.pg_process is not None,
@@ -562,6 +581,10 @@ class BwrapSandbox(Sandbox):
             returncode = 1
         finally:
             self._end_pg(spec)
+            try:
+                self._write_back_logins(spec.playground, host_home)
+            except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
+                logger.warning(f"Could not save the renewed login of the agent: {e}")
             try:
                 self._rescue_home_files(spec.playground, home_before)
             except Exception as e:  # noqa: BLE001 - a failed rescue must not keep the cleanup below from running

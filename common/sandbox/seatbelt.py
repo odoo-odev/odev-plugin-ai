@@ -254,7 +254,6 @@ class SeatbeltSandbox(Sandbox):
                 rw_raw.extend([dst, src])
 
         rw_raw.extend(spec.agent_dirs)
-        rw_raw.extend(f for f in spec.agent_files if f.exists())
 
         if spec.pg_process is not None:
             # The socket's folder only: the data dir holds the cluster's configuration (pg_hba.conf,
@@ -417,7 +416,8 @@ class SeatbeltSandbox(Sandbox):
         if not self._display_sandbox_warning(
             binds=spec.final_binds,
             agent_dirs=spec.agent_dirs,
-            agent_files=spec.agent_files,
+            agent_ro_dirs=spec.agent_ro_dirs,
+            agent_overlay_dirs=spec.agent_overlay_dirs,
             database=spec.database,
             db_user=spec.db_user,
             ephemeral_pg=spec.pg_process is not None,

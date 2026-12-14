@@ -38,14 +38,14 @@ following tools must be installed on your host system:
     ```
 -   **RTK (Rust Token Killer)**: **Critical for performance and cost.** It optimizes almost all command outputs sent to
     the AI (saving 60-90% on token usage). `odev` automatically binds your host's `rtk` binary and its cache
-    (`~/.cache/rtk`) into the AI sandbox.
+    (`~/.cache/rtk`, in a throwaway layer like the rest of `~/.cache`) into the AI sandbox.
     ```bash
     curl -fsSL https://raw.githubusercontent.com/rtk-ai/rtk/refs/heads/master/install.sh | sh
     rtk init --global
     ```
 -   **Rust (rustup)**: optional, to work on Rust projects (cargo, rustc, rustfmt, clippy). `~/.rustup` and
     `~/.cargo/bin` are bound **read-only**; the agent can build in its workspace but cannot alter the toolchain.
-    Cargo's home is a separate cache (`~/.cache/odev-ai/cargo`), so `~/.cargo/config.toml` and registry tokens
+    Cargo's home is a separate cache (`~/.cache/odev-ai/cargo`, thrown away with the session), so `~/.cargo/config.toml` and registry tokens
     (`credentials.toml`) are never exposed. Crates are downloaded from crates.io, which the network proxy allows.
 -   **Node.js & npm (npx)**: Essential for automatic browser provisioning (Chrome) during tour tests and AI-driven UI
     validation.
@@ -193,10 +193,25 @@ of the first message.
   reads and writes the clipboard, sees the screen and types into your windows; browsers (Odoo tours) run headless
   without it. An agent then cannot read the clipboard itself: with `--clipboard <empty folder>` (Odesk passes it), odev
   puts `xclip`, `wl-paste` and `xsel` stand-ins there that serve only the image Odesk saves in it when you paste one.
+- **Your agents' configuration** (`~/.claude`, `~/.claude.json`, `~/.copilot`, `~/.gemini`…): hooks, plugins, MCP
+  servers and trusted folders written there would run the next time you start the agent yourself. The agent gets a
+  copy made for the session and thrown away with it, trusted folders included. Two exceptions, plain data: the
+  conversations of the folder it works in (`~/.claude/projects/<folder>`, `~/.copilot/session-state`,
+  `~/.gemini/antigravity-cli`), bound so you can resume them and Odesk lists them, and its login file, saved back to
+  your machine when the agent renewed it (only a plain JSON file). Other folders' conversations are not in the sandbox.
+- **What your shells and tools run** — `~/.cache`, `~/.nvm`, `~/.n`, `~/.asdf`, `~/.config/rtk`: the agent writes
+  there into a throwaway layer (an overlay); with an older bubblewrap (before 0.11), they are read-only and `~/.cache`
+  is an empty one of the session. `~/.agents` and the skills clones (odev runs git in them) are read-only.
+- **odev's shared folders** — `<odev>/worktrees`, `<odev>/virtualenvs` and the Odoo repositories: shared by every
+  session and used by odev on your machine, they get a throwaway layer too (read-only with an older bubblewrap). A
+  folder of the run inside them, such as the worktree of `-V`, stays writable, and so does its repository's `.git`
+  (hooks and config read-only), so its commits are kept.
+- **The database's filestore**: the database is a copy, and so is what the agent does to its attachments (a throwaway
+  layer; with an older bubblewrap, attachments are read but none can be added).
 - **Your pre-commit cache** (`~/.cache/pre-commit`): its hook environments run on your machine at your next commit, so
-  the agent gets a copy it may change and that is dropped with the session (an overlay on Linux, the cache read-only and
-  a new one beside it on macOS and older bubblewrap). Hooks already installed are reused, new ones are installed for the
-  session only.
+  the agent gets a copy it may change and that is dropped with the session (with the rest of `~/.cache`, or the cache
+  read-only and a new one beside it with an older bubblewrap). Hooks already installed are reused, new ones are
+  installed for the session only.
 
 ## MCP servers
 
