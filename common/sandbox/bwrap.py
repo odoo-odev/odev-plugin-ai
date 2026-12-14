@@ -18,6 +18,7 @@ from odev.common.browsers import Chrome
 from odev.common.console import console
 from odev.common.logging import logging
 
+from . import seccomp
 from .base import (
     ExecutionSpec,
     Sandbox,
@@ -563,7 +564,10 @@ class BwrapSandbox(Sandbox):
             # To prevent secrets (like API keys) from appearing in process listings (ps),
             # we write the bwrap arguments to a temporary protected file and pass them
             # to bwrap via a file descriptor using shell redirection.
-            with tempfile.NamedTemporaryFile(mode="wb", prefix="odev-ai-args-", delete=True) as f:
+            with (
+                tempfile.NamedTemporaryFile(mode="wb", prefix="odev-ai-args-", delete=True) as f,
+                tempfile.NamedTemporaryFile(mode="wb", prefix="odev-ai-seccomp-", delete=True) as filter_file,
+            ):
                 os.chmod(f.name, 0o600)
                 # bwrap --args expects null-separated arguments.
                 # We ONLY put secrets in the FD to avoid "usage: bwrap" errors
@@ -576,7 +580,14 @@ class BwrapSandbox(Sandbox):
                 cmd_str = " ".join(shlex.quote(str(x)) for x in cmd[1:])
                 # We use FD 3 for the arguments.
                 # --clearenv first: the agent gets the environment built for it, not the user's.
-                full_cmd = f"bwrap --clearenv --args 3 {cmd_str} 3<{shlex.quote(f.name)}"
+                head, redirects = "bwrap --clearenv", f" 3<{shlex.quote(f.name)}"
+                if seccomp.supported():
+                    # No typing into the user's terminal (see `seccomp`): bwrap reads the filter on FD 5.
+                    filter_file.write(seccomp.tty_injection_filter())
+                    filter_file.flush()
+                    head += " --seccomp 5"
+                    redirects += f" 5<{shlex.quote(filter_file.name)}"
+                full_cmd = f"{head} --args 3 {cmd_str}{redirects}"
                 if spec.net is not None:
                     # bwrap writes the sandbox's pid there: the proxy reads its listening ports.
                     full_cmd += f" 4>{shlex.quote(str(spec.net.info_file))}"

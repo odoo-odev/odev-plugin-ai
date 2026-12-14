@@ -199,6 +199,9 @@ of the first message.
 - **Your DNS resolver's socket** (systemd-resolved): it answers lookups whatever the network, so names could carry
   data out unseen by the network filter. With the filter on, the sandbox has no resolver at all (the proxy resolves
   names); with it off, only the resolver's `resolv.conf` file.
+- **Your terminal's input**: the agent cannot type into the terminal it shares with your shell (`TIOCSTI`,
+  `TIOCLINUX`, refused by a seccomp filter on x86-64 and arm64), which would run a command on your machine once it
+  exits. Linux 6.2 and later refuse it already unless set otherwise; older kernels do not.
 - **Your environment variables**: the agent starts from an empty environment. It gets what odev sets for it, the
   terminal and locale settings (`TERM`, `LC_*`…) and the agents' own (`ANTHROPIC_*`, `CLAUDE_*`, `GEMINI_*`,
   `COPILOT_*`, `OPENCODE_*`); cloud keys, passwords and tokens you exported (`AWS_*`, `PGPASSWORD`…) stay out.

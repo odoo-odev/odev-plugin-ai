@@ -35,4 +35,4 @@ def test_bwrap_starts_from_an_empty_environment() -> None:
 
     from odev.plugins.odev_plugin_ai.common.sandbox import bwrap  # noqa: PLC0415
 
-    assert "bwrap --clearenv --args 3" in inspect.getsource(bwrap.BwrapSandbox.execute)
+    assert 'head, redirects = "bwrap --clearenv"' in inspect.getsource(bwrap.BwrapSandbox.execute)
