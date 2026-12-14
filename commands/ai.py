@@ -28,6 +28,10 @@ the command line - and before a prompt, that word is the prompt's, not a session
 """
 
 
+DATABASE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}")
+"""What a database name the prompt's first word is tried as may look like: nothing SQL could read as code."""
+
+
 class AICommand(DatabaseCommand, AICommandMixin):
     """Launch an AI CLI agent sandboxed with bwrap."""
 
@@ -65,14 +69,16 @@ class AICommand(DatabaseCommand, AICommandMixin):
     """Url of the page the pasted content was copied on, when the browser said it."""
 
     def infer_database_instance(self):
+        from odev.common.databases import DummyDatabase  # noqa: PLC0415 - only needed on this path
+
+        # The first positional arg may be the start of the prompt, which can come from a task
+        # someone else wrote: anything that is not a plain database name is never looked up,
+        # as odev builds that lookup's SQL from the name as it is.
+        if self.database_name and not DATABASE_NAME.fullmatch(self.database_name):
+            return DummyDatabase()
         try:
             return super().infer_database_instance()
-        except Exception:  # noqa: BLE001 - see below, any failure means "not a database"
-            # The first positional arg may be the start of the prompt (not a real database name).
-            # Catching broadly here prevents SQL syntax errors when the "name" contains characters
-            # like apostrophes (e.g. French text) that break raw-string SQL in database_exists().
-            from odev.common.databases import DummyDatabase  # noqa: PLC0415 - only needed on this path
-
+        except Exception:  # noqa: BLE001 - any failure means "not a database"
             return DummyDatabase()
 
     def _wait_for_copy(self) -> None:
