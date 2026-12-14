@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import tempfile
 import threading
 import time
@@ -327,13 +328,57 @@ def test_connect_upstream_falls_back_to_secondary_family(monkeypatch: pytest.Mon
             (socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", port)),
         ]
         monkeypatch.setattr(netproxy.socket, "getaddrinfo", lambda *_a, **_kw: fake_infos)
-        conn = netproxy._connect_upstream("dual.example", port, timeout=3.0)
+        # A `.localhost` name: any other name resolving to the loopback is refused (see below).
+        conn = netproxy._connect_upstream("dual.localhost", port, timeout=3.0)
         try:
             assert conn.family == socket.AF_INET
             peer, _ = server.accept()
             peer.close()
         finally:
             conn.close()
+
+
+def test_connect_upstream_refuses_a_name_resolving_to_the_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An allowed name pointing at 127.0.0.1 or the cloud metadata address must not reach the host's services."""
+    for address in ("127.0.0.1", "169.254.169.254", "0.0.0.0", "::1"):  # noqa: S104 - an address refused, not bound
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        infos = [(family, socket.SOCK_STREAM, 0, "", (address, 443))]
+        monkeypatch.setattr(netproxy.socket, "getaddrinfo", lambda *_a, _i=infos, **_kw: _i)
+        with pytest.raises(OSError, match="no outside address"):
+            netproxy._connect_upstream("rebind.example", 443, timeout=1.0)
+
+
+@pytest.mark.parametrize(
+    ("host", "valid"),
+    [
+        ("api.github.com", True),
+        ("my_host-1.example", True),
+        ("10.0.0.1", True),
+        ("::1", True),
+        ("evil\x1b]0;x\x07.com", False),
+        ('a" & do shell script "id', False),
+        ("a\r\nX-Injected: 1", False),
+        ("[odev] Allow?", False),
+        ("", False),
+        ("a" * 254, False),
+    ],
+)
+def test_only_plain_host_names_reach_a_prompt(host: str, valid: bool) -> None:
+    assert netproxy.valid_host(host) is valid
+
+
+def test_macos_prompt_passes_the_host_as_an_argument(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.setattr(netproxy.shutil, "which", lambda _name: "/usr/bin/osascript")
+    monkeypatch.setattr(
+        netproxy.subprocess,
+        "run",
+        lambda argv, **_kw: seen.append(argv) or subprocess.CompletedProcess(argv, 0, stdout="", stderr=""),
+    )
+    netproxy._prompt_osascript('x" & do shell script "id', 443, "perso", 5)
+    script, text = seen[0][2], seen[0][3]
+    assert "do shell script" not in script
+    assert text.startswith('odev ai (perso) wants to connect to x"')
 
 
 def test_connect_error_returns_502_and_records_error_event(runtime_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -396,6 +441,12 @@ def test_only_the_placeholder_is_swapped_for_the_token(host: str, sent: str | No
         # A mutation naming the repository by its node id, a viewer query, or no JSON: nothing.
         (b'{"query":"mutation CreatePR {...}","variables":{"input":{"repositoryId":"R_kgDO"}}}', None),
         (b'{"query":"{ viewer { login } }"}', None),
+        # Several owners: none of them, or the others would get the first one's token.
+        (
+            b'{"query":"{ a: repository(owner: \\"odoo-ps\\", name: \\"x\\") { id } }","variables":{"owner":"odoo"}}',
+            None,
+        ),
+        (b'{"variables":{"input":{"owner":"Odoo"}}}', "odoo"),
         (b"not json", None),
         (b"[1]", None),
     ],
@@ -408,14 +459,86 @@ def test_a_request_without_an_org_gets_the_last_one_seen(runtime_dir: Path) -> N
     """Gh pr create asks the repository by owner, then creates the pull request by node id only."""
     session = _github_session()
     try:
-        assert session._request_org("api.github.com", "/user", None) is None
+        assert session._request_org("api.github.com", "/user", None) == (None, True)
         owner = b'{"variables":{"owner":"odoo-odev","name":"odev"}}'
-        assert session._request_org("api.github.com", "/graphql", owner) == "odoo-odev"
-        assert session._request_org("api.github.com", "/graphql", b'{"variables":{"input":{}}}') == "odoo-odev"
-        assert session._request_org("api.github.com", "/repos/odoo-ps/x/pulls", None) == "odoo-ps"
-        assert session._request_org("api.github.com", "/user", None) == "odoo-ps"
+        assert session._request_org("api.github.com", "/graphql", owner) == ("odoo-odev", True)
+        assert session._request_org("api.github.com", "/graphql", b'{"variables":{"input":{}}}') == ("odoo-odev", True)
+        assert session._request_org("api.github.com", "/repos/odoo-ps/x/pulls", None) == ("odoo-ps", True)
+        assert session._request_org("api.github.com", "/user", None) == ("odoo-ps", True)
     finally:
         session.stop()
+
+
+def _org_tokens_session(answer: str | None, asked: list[str]) -> netproxy.NetSession:
+    """A session in odoo-ps's folder, with a token of its own for the odoo organisation."""
+    tokens = {"odoo-ps": "ps-token", "odoo": "odoo-token"}
+
+    def prompter(host: str, _port: int, _profile: str, _timeout: float) -> str:
+        asked.append(host)
+        return answer or "deny"
+
+    return netproxy.NetSession(
+        profile="",
+        allow=[],
+        deny=[],
+        github_token="ps-token",  # noqa: S106 - a test token
+        github_token_for_org=lambda org: tokens.get(org or "odoo-ps", "ps-token"),
+        github_home_org="odoo-ps",
+        cwd="/w",
+        on_always=print,
+        interactive=answer is not None,
+        prompter=prompter if answer else None,
+    )
+
+
+def test_another_organisations_token_is_asked_about_once(runtime_dir: Path) -> None:
+    asked: list[str] = []
+    session = _org_tokens_session("session", asked)
+    try:
+        assert session._request_org("api.github.com", "/repos/odoo-ps/x/pulls", None) == ("odoo-ps", True)
+        assert session._request_org("api.github.com", "/repos/someone/x", None) == ("someone", True)
+        assert asked == []
+        assert session._request_org("api.github.com", "/repos/odoo/odoo/pulls", None) == ("odoo", True)
+        assert session._request_org("api.github.com", "/repos/odoo/enterprise", None) == ("odoo", True)
+        assert asked == ["github.com/odoo"]
+    finally:
+        session.stop()
+
+
+def test_a_refused_organisation_is_not_the_last_one_seen(runtime_dir: Path) -> None:
+    """Refused, its token must not come back with the next request that names no organisation."""
+    asked: list[str] = []
+    session = _org_tokens_session("deny", asked)
+    try:
+        session._request_org("api.github.com", "/repos/odoo-ps/x", None)
+        assert session._request_org("api.github.com", "/repos/odoo/odoo", None) == ("odoo", False)
+        assert session._request_org("api.github.com", "/graphql", b'{"variables":{"input":{}}}') == ("odoo-ps", True)
+    finally:
+        session.stop()
+
+
+def test_another_organisations_token_is_refused_with_nobody_to_ask(runtime_dir: Path) -> None:
+    session = _org_tokens_session(None, [])
+    try:
+        assert session._request_org("api.github.com", "/repos/odoo/odoo", None) == ("odoo", False)
+    finally:
+        session.stop()
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        ("/repos/odoo-ps/x/pulls?state=open", False),
+        ("/repos/odoo-ps/../odoo/odoo", True),
+        ("/repos/odoo-ps/%2e%2e/odoo/odoo", True),
+        ("/repos/odoo-ps%2Fx/../odoo", True),
+        ("/repos/./odoo/odoo", True),
+        ("/repos/odoo-ps\\x", True),
+        ("/search/code?q=a/../b", False),
+    ],
+)
+def test_github_path_is_ambiguous(target: str, expected: bool) -> None:
+    assert netproxy.github_path_is_ambiguous(target) is expected
 
 
 class _FakeSock:

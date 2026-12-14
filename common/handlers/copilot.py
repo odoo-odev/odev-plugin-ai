@@ -75,11 +75,8 @@ class CopilotHandler(BaseAgentHandler):
     def get_config_dirs(self):
         return [".copilot", ".config/github-copilot"]
 
-    def get_persistent_dirs(self):
-        return [".copilot", ".config/github-copilot"]
-
-    def get_creds_files(self):
-        return ["config.json", "hosts.json"]
+    def get_session_dirs(self, cwd: str) -> list[str]:
+        return [".copilot/session-state"]
 
     def get_agent_config_rel_path(self):
         return ".copilot"

@@ -67,6 +67,16 @@ def test_report_schema(monkeypatch, tmp_path):
     }
 
 
+def test_a_failed_scan_is_not_clean(monkeypatch, tmp_path):
+    """Gitleaks giving up on a folder (timeout, bad config...) must not let an agent start as if it were clean."""
+    monkeypatch.setattr(secret_scan.shutil, "which", lambda name: "/bin/gitleaks")
+    monkeypatch.setattr(secret_scan.subprocess, "run", lambda *a, **k: completed(2, ""))
+    report = secret_scan.build_report([tmp_path])
+    assert report["status"] == "error"
+    assert report["failed"] == [str(tmp_path)]
+    assert report["scanned"] == []
+
+
 @pytest.mark.parametrize(
     ("status", "findings", "failed", "code"),
     [("clean", [], [], 0), ("findings", [{}], [], 1), ("unavailable", [], [], 2), ("clean", [], ["/x"], 2)],
