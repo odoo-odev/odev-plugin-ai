@@ -183,6 +183,8 @@ GRAPHQL_BODY_MAX = 1 << 20
 
 _GRAPHQL_OWNER_RE = re.compile(r'\b(?:owner|repositoryOwner|login)\s*:\s*"([A-Za-z0-9][A-Za-z0-9-]*)"')
 _GRAPHQL_OWNER_KEYS = ("owner", "repositoryOwner", "org", "organization", "login")
+_GRAPHQL_NAME_WITH_OWNER = "repositoryNameWithOwner"
+_GRAPHQL_NAME_WITH_OWNER_RE = re.compile(r'\brepositoryNameWithOwner\s*:\s*"([A-Za-z0-9][A-Za-z0-9-]*)/')
 
 
 def _graphql_variable_owners(value: object) -> set[str]:
@@ -192,16 +194,28 @@ def _graphql_variable_owners(value: object) -> set[str]:
     if not isinstance(value, dict):
         return set()
     found = {v.lower() for k, v in value.items() if k in _GRAPHQL_OWNER_KEYS and isinstance(v, str) and v}
+    # `createCommitOnBranch` names its repository as "owner/name".
+    if isinstance(named := value.get(_GRAPHQL_NAME_WITH_OWNER), str) and "/" in named:
+        found.add(named.split("/", 1)[0].lower())
     return found.union(*(_graphql_variable_owners(v) for v in value.values()))
+
+
+def _graphql_owners(data: dict) -> set[str]:
+    """Every owner a GraphQL request names, in its variables or its query."""
+    owners = _graphql_variable_owners(data.get("variables"))
+    if isinstance(query := data.get("query"), str):
+        owners |= {m.lower() for m in _GRAPHQL_OWNER_RE.findall(query)}
+        owners |= {m.lower() for m in _GRAPHQL_NAME_WITH_OWNER_RE.findall(query)}
+    return owners
 
 
 def github_org_from_graphql(body: bytes) -> str | None:
     """The organisation a GitHub GraphQL request names, in its variables or its query, else None.
 
     `gh` names the repository by owner and name (``gh pr create -R odoo-odev/odev`` sends
-    ``{"owner": "odoo-odev", ...}``); a mutation naming it only by node id gives nothing here.
-    A request naming several owners gives nothing either: whichever was picked, the others
-    would be reached with its token.
+    ``{"owner": "odoo-odev", ...}``); a mutation naming it only by node id gives nothing here
+    (see `github_mutation_owner`). A request naming several owners gives nothing either:
+    whichever was picked, the others would be reached with its token.
     """
     try:
         data = json.loads(body)
@@ -209,9 +223,129 @@ def github_org_from_graphql(body: bytes) -> str | None:
         return None
     if not isinstance(data, dict):
         return None
-    owners = _graphql_variable_owners(data.get("variables"))
-    if isinstance(query := data.get("query"), str):
-        owners |= {m.lower() for m in _GRAPHQL_OWNER_RE.findall(query)}
+    owners = _graphql_owners(data)
+    return owners.pop() if len(owners) == 1 else None
+
+
+_NODE_ID = re.compile(r"[A-Z]{1,8}_[A-Za-z0-9_-]{4,}")
+_LEGACY_NODE_ID = re.compile(r"[A-Za-z0-9+/]{12,}={0,2}")
+_LEGACY_NODE_ID_TEXT = re.compile(rb"\d{2,3}:[A-Za-z]+\d")
+_GRAPHQL_STRING = re.compile(r'"(?:[^"\\\n]|\\.)*"')
+
+MAX_NODE_IDS = 50
+"""The most node ids of one mutation looked up: `gh` sends one or two."""
+
+NODE_OWNERS_QUERY = (
+    "query($ids:[ID!]!){nodes(ids:$ids){__typename"
+    " ... on RepositoryOwner{login}"
+    " ... on Repository{owner{login}}"
+    " ... on RepositoryNode{repository{owner{login}}}"
+    " ... on PullRequestReviewThread{repository{owner{login}}}}}"
+)
+"""Asks GitHub whose each node is: an owner, a repository, or what a repository holds."""
+
+
+def _is_node_id(text: str) -> bool:
+    """Whether ``text`` reads as a GitHub node id, of today's form (``R_kgDO…``) or the former one."""
+    if _NODE_ID.fullmatch(text):
+        return True
+    if not _LEGACY_NODE_ID.fullmatch(text):
+        return False
+    try:
+        return bool(_LEGACY_NODE_ID_TEXT.match(base64.b64decode(text + "=" * (-len(text) % 4))))
+    except ValueError:
+        return False
+
+
+def _strings(value: object) -> list[str]:
+    """Every string in a JSON value, nested ones included."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        value = list(value.values())
+    return [s for v in value for s in _strings(v)] if isinstance(value, list) else []
+
+
+def graphql_node_ids(data: dict) -> set[str] | None:
+    """The node ids a GraphQL request names, in its variables or written in its query.
+
+    None when a string of the query cannot be read as it is written (a block string, an escape
+    JSON does not have): an id could hide there.
+    """
+    texts = _strings(data.get("variables"))
+    query = data.get("query")
+    if isinstance(query, str):
+        if '"""' in query:
+            return None
+        for literal in _GRAPHQL_STRING.findall(query):
+            try:
+                texts.append(json.loads(literal))
+            except ValueError:
+                return None
+    return {text for text in texts if _is_node_id(text)}
+
+
+def github_node_owners(ids: set[str], authorization: str | None) -> set[str] | None:
+    """Ask GitHub who owns each of ``ids``; None when one of them has no owner it tells.
+
+    Asked with the request's own login: a node it cannot see, it cannot write either.
+    """
+    import http.client  # noqa: PLC0415 - only for a mutation naming nodes
+
+    if not authorization or len(ids) > MAX_NODE_IDS:
+        return None
+    payload = json.dumps({"query": NODE_OWNERS_QUERY, "variables": {"ids": sorted(ids)}})
+    connection = http.client.HTTPSConnection("api.github.com", timeout=15)
+    try:
+        connection.request(
+            "POST",
+            "/graphql",
+            body=payload,
+            headers={"Authorization": authorization, "Content-Type": "application/json", "User-Agent": "odev"},
+        )
+        nodes = json.loads(connection.getresponse().read(GRAPHQL_BODY_MAX))["data"]["nodes"]
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        return None
+    finally:
+        connection.close()
+    owners: set[str] = set()
+    for node in nodes if isinstance(nodes, list) and len(nodes) == len(ids) else [None]:
+        try:
+            holder = node.get("repository") or node
+            login = (holder.get("owner") or node).get("login")
+        except AttributeError:
+            return None
+        if not isinstance(login, str) or not login:
+            return None
+        owners.add(login.lower())
+    return owners
+
+
+def github_mutation_owner(
+    body: bytes, authorization: str | None, lookup: Callable[[set[str], str | None], set[str] | None]
+) -> str | None:
+    """The one owner a GraphQL mutation writes to, or None when it cannot be told.
+
+    `gh` names what it changes by node id (``createIssue(input: {repositoryId: …})``): read as
+    a request "naming no owner", such a mutation would write anywhere, an attacker's public
+    issue included. The owners of its ids are asked to GitHub (``lookup``) and added to those
+    it names: one owner in all, or the mutation is not let through.
+    """
+    try:
+        data = json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    owners = _graphql_owners(data)
+    ids = graphql_node_ids(data)
+    if ids is None:
+        return None
+    if ids:
+        found = lookup(ids, authorization)
+        if found is None:
+            return None
+        owners |= found
     return owners.pop() if len(owners) == 1 else None
 
 
@@ -413,6 +547,12 @@ def _inside(address: str) -> bool:
     return _host_local(str(ip)) or ip.is_private or ip in _SHARED_ADDRESS_SPACE
 
 
+def _local_name(host: str) -> bool:
+    """Return whether ``host`` is a name of the host itself (``localhost``, ``x.localhost``)."""
+    name = host.lower().rstrip(".")
+    return name == "localhost" or name.endswith(".localhost")
+
+
 def _connect_upstream(host: str, port: int, timeout: float = 15.0) -> socket.socket:
     """Connect to ``(host, port)`` with Happy Eyeballs so a stalled IPv6 route falls back to IPv4 fast.
 
@@ -421,8 +561,7 @@ def _connect_upstream(host: str, port: int, timeout: float = 15.0) -> socket.soc
     addresses are dropped. An address the user allowed as such, or ``localhost``, is used as asked.
     """
     infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
-    name = host.lower().rstrip(".")
-    if not _ip_literal(host) and name != "localhost" and not name.endswith(".localhost"):
+    if not _ip_literal(host) and not _local_name(host):
         infos = [info for info in infos if not _inside(info[4][0])]
     if not infos:
         raise OSError(f"getaddrinfo returned no outside address for {host}:{port}")
@@ -1772,8 +1911,9 @@ class NetSession:
         key = host if port in (80, 443) or "/" in host else f"{host}:{port}"
         decision = self.policy.decide(key)
         source, why = "rule", "denied by the configuration"
-        if decision == "ask" and self.audit and _ip_literal(host) and _inside(host):
-            # Audit lets the rest through unasked, never the host or its networks.
+        if decision == "ask" and self.audit and (_local_name(host) or (_ip_literal(host) and _inside(host))):
+            # Audit lets the rest through unasked, never the host or its networks, by address or
+            # by name: `localhost` is connected to as asked (see `_connect_upstream`).
             decision, why = "deny", "the host or its networks, never let through by audit"
         elif decision == "ask" and self.audit:
             self.audited[host] = self.audited.get(host, 0) + 1
@@ -1997,6 +2137,25 @@ class NetSession:
         allowed, _why = self._authorize(f"github.com/{org}", 443)
         return allowed
 
+    def _github_sender(
+        self, host: str, parts: list[str], sent: str | None, body: bytes | None, org: str | None
+    ) -> tuple[str | None, str | None, bool]:
+        """The owner a GitHub request is for, the token it gets, and whether it may go out.
+
+        ``org`` is the one its path or its body named. A request that writes is for the owner
+        of what it writes to: for a mutation, the one of the nodes it names, not the latest seen.
+        """
+        method, target = parts[0], parts[1] if len(parts) >= 2 else ""  # noqa: PLR2004
+        token = (self.github_token_for_org(org) if self.github_token_for_org else None) or self.github_token
+        if not github_request_writes(method, host, target, body):
+            return org, token, True
+        if body is not None:
+            org = github_mutation_owner(body, _github_request_authorization(host, sent, token), github_node_owners)
+        if not self._github_write_allowed(org, target):
+            return org, None, False
+        token = (self.github_token_for_org(org) if self.github_token_for_org else None) or self.github_token
+        return org, token, True
+
     def _refuse_github(self, tls: ssl.SSLSocket, host: str, org: str | None, request_line: str) -> None:
         """Answer 403 to a GitHub request whose organisation's token was refused, or whose path is ambiguous."""
         self._log(f"github {host} refused: {request_line.rsplit(' ', 1)[0]}")
@@ -2034,10 +2193,10 @@ class NetSession:
         if not allowed:
             self._refuse_github(tls, host, org, request_line)
             return
-        if github_request_writes(parts[0], host, target, body) and not self._github_write_allowed(org, target):
+        org, token, allowed = self._github_sender(host, parts, fields.get("authorization"), body, org)
+        if not allowed:
             self._refuse_github(tls, host, org, request_line)
             return
-        token = (self.github_token_for_org(org) if self.github_token_for_org else None) or self.github_token
         # Kept alive towards GitHub so that it frames its answer (a length or chunks):
         # with Connection: close it may end the body by closing, and not close.
         if authorization := _github_request_authorization(host, fields.get("authorization"), token):

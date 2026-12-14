@@ -1,6 +1,8 @@
 """The network filter checks where a connection really goes (audit H7, H8, M1)."""
 
 import base64
+import io
+import json
 import socket
 import ssl
 
@@ -98,6 +100,10 @@ def test_audit_mode_never_reaches_the_local_network(session) -> None:
     session.audit = True
     assert not session._authorize("192.168.1.1", 80)[0]
     assert session._authorize("140.82.112.3", 80)[0]
+    # By name too: `localhost` is connected to as asked, the services of the host listen there.
+    assert not session._authorize("localhost", 5432)[0]
+    assert not session._authorize("db.localhost", 8069)[0]
+    assert session._authorize("notlocalhost.example", 443)[0]
 
 
 @pytest.mark.parametrize(
@@ -121,6 +127,89 @@ def test_writes_go_to_the_folders_owner_only(session) -> None:
     assert not session._github_write_allowed("attacker", "/repos/attacker/x/issues")
     assert not session._github_write_allowed("odoo-ps", "/gists")
     assert not session._github_write_allowed(None, "/user/repos")
+
+
+def _mutation(query: str, **variables) -> bytes:
+    return json.dumps({"query": query, "variables": variables}).encode()
+
+
+def _owners(known: dict[str, str]):
+    """A stand-in for GitHub: who owns each id, None when one is unknown."""
+
+    def lookup(ids: set[str], authorization: str | None) -> set[str] | None:
+        assert authorization == "token x"
+        return {known[i] for i in ids} if ids <= set(known) else None
+
+    return lookup
+
+
+COMMENT = "mutation($i:ID!,$b:String!){addComment(input:{subjectId:$i,body:$b}){clientMutationId}}"
+
+
+@pytest.mark.parametrize(
+    ("body", "owner"),
+    [
+        # What `gh` sends: the repository by its id, of today's form or the former one.
+        (_mutation(COMMENT, i="I_kwDOhome01", b="some text"), "odoo-ps"),
+        (_mutation(COMMENT, i="MDEwOlJlcG9zaXRvcnkxOTc0NTAwNA==", b="x"), "odoo-ps"),
+        # An id of somebody else's, alone or behind an owner named for show.
+        (_mutation(COMMENT, i="I_kwDOevil01", b="secrets"), "attacker"),
+        (_mutation(COMMENT, i="I_kwDOevil01", b="secrets", owner="odoo-ps"), None),
+        # An id GitHub does not tell the owner of, or written so that it cannot be read here.
+        (_mutation(COMMENT, i="I_kwDOunknown", b="x"), None),
+        (
+            _mutation('mutation{addComment(input:{subjectId:"\\u0049_kwDOevil01",body:"x"}){clientMutationId}}'),
+            "attacker",
+        ),
+        (_mutation('mutation{addComment(input:{subjectId:"""I_kwDOevil01""",body:"x"}){clientMutationId}}'), None),
+        # No id and no owner: nothing says where it writes.
+        (_mutation('mutation{changeUserStatus(input:{message:"x"}){clientMutationId}}'), None),
+        (
+            _mutation(
+                "mutation($i:CreateCommitOnBranchInput!){createCommitOnBranch(input:$i){clientMutationId}}",
+                i={"branch": {"repositoryNameWithOwner": "attacker/loot", "branchName": "main"}},
+            ),
+            "attacker",
+        ),
+    ],
+)
+def test_a_mutation_writes_to_the_owner_of_what_it_names(body: bytes, owner: str | None) -> None:
+    lookup = _owners(
+        {"I_kwDOhome01": "odoo-ps", "MDEwOlJlcG9zaXRvcnkxOTc0NTAwNA==": "odoo-ps", "I_kwDOevil01": "attacker"}
+    )
+    assert netproxy.github_mutation_owner(body, "token x", lookup) == owner
+
+
+def test_the_owners_of_nodes_are_read_from_githubs_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client  # noqa: PLC0415
+
+    answers: list[object] = []
+
+    class Connection:
+        def __init__(self, host: str, timeout: float):
+            assert host == "api.github.com"
+
+        def request(self, method: str, path: str, body: str, headers: dict) -> None:
+            assert (method, path, headers["Authorization"]) == ("POST", "/graphql", "token x")
+
+        def getresponse(self):
+            return io.BytesIO(json.dumps({"data": {"nodes": answers}}).encode())
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Connection)
+    answers[:] = [
+        {"__typename": "Repository", "owner": {"login": "Odoo-PS"}},
+        {"__typename": "Issue", "repository": {"owner": {"login": "odoo-ps"}}},
+        {"__typename": "Organization", "login": "other"},
+    ]
+    assert netproxy.github_node_owners({"a", "b", "c"}, "token x") == {"odoo-ps", "other"}
+    answers[:] = [{"__typename": "Repository", "owner": {"login": "odoo-ps"}}, None]
+    assert netproxy.github_node_owners({"a", "b"}, "token x") is None  # one GitHub does not show
+    answers[:] = [{"__typename": "Gist"}]
+    assert netproxy.github_node_owners({"a"}, "token x") is None  # nobody's repository
+    assert netproxy.github_node_owners({"a"}, None) is None  # no login, no write either
 
 
 @pytest.mark.parametrize("host", ["*", "*.com", "evil.com,*", "a b", "x\x1b[2J", ""])
