@@ -15,7 +15,7 @@ from .agents_md import SANDBOX_PATH, sandbox_md_ready
 from .editor import PromptEditingAbortedError, edit_prompt
 from .handlers import get_agent_handler
 from .mcp import McpSetup, load_folder_servers
-from .netproxy import NetSession, detect_github_org
+from .netproxy import NetSession, detect_github_org, valid_grant
 from .postgres import PostgresSandbox
 from .sandbox import ExecutionSpec, get_sandbox
 from .skills import extra_skill_repositories, skills_clone_path
@@ -406,7 +406,7 @@ class AgentCLI(OdevFrameworkMixin):
             github_token_for_org=token_for_org,
             github_home_org=cwd_org,
             cwd=cwd,
-            on_always=lambda host: self.config.ai.add_net_allow(host, profile),
+            on_always=lambda host: valid_grant(host) and self.config.ai.add_net_allow(host, profile),
             on_remove_always=lambda host: self.config.ai.remove_net_allow(host, profile),
             audit=audit,
             interactive=not self.headless,

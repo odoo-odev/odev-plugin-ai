@@ -261,6 +261,27 @@ The default hosts (agents, GitHub, package registries) are listed in `net_allow_
 shows the missing ones and restores them with its Sync button, or add them with `odev config ai.net_allow`.
 Google's APIs are reduced to Gemini's and Antigravity's (`*.googleapis.com` and `*.googleusercontent.com` are no longer
 allowed unasked: Cloud Storage or Drive would let an agent send files out); a config that still lists them loses them.
+GitHub's wildcards (`*.github.com`, `*.githubusercontent.com`) are replaced the same way by the hosts git, `gh` and the
+agents read from: `gist.github.com` is no longer allowed unasked.
+
+The proxy checks where a connection really goes, not only the name it is asked for:
+
+- an allowed name is allowed for the web (ports 80 and 443); any other port of it is asked about (`host:port`);
+- a tunnel to port 443 must carry TLS for the host allowed: a handshake naming another host (a site sharing the same
+  CDN) or none is cut; a plain HTTP request goes out with the `Host` it was allowed for;
+- a name never leads to your machine or your networks (loopback, private ranges, `100.64/10`), even one whose DNS
+  answer points there; to reach a machine of your network, allow its address. In `audit` mode, these addresses are
+  refused rather than let through;
+- GitHub's TLS is always opened by the proxy, token or not: a request that writes (a push, an issue, a pull request, a
+  GraphQL mutation) to another owner than the working folder's is asked about first (`github.com/<owner>`), and a gist
+  written is asked about as `github.com/gists`. An agent given a token of someone else's in a task cannot send your
+  files to their repository unseen;
+- what is granted or saved as always allowed is one host (with its port) or one GitHub owner, never a pattern: a name
+  holding `*`, `,` or a control character is refused.
+
+What it cannot see: inside a tunnel it does not open, a request's own `Host` (domain fronting on a CDN that allows
+it), and what an allowed API does with a key the agent brings (an Anthropic or Gemini key of someone else's would
+work there).
 
 When `gh` is installed, the proxy also holds the GitHub token: the sandbox only sees a placeholder, and the proxy swaps
 it for the real token on requests to `github.com` and `api.github.com`. Only the placeholder is swapped: a request

@@ -59,3 +59,13 @@ def test_a_config_written_with_the_former_defaults_loses_them():
     assert "generativelanguage.googleapis.com" in items
     assert store.values["net_allow"] == value
     assert AiSection.net_allow.fget(store) == value
+
+
+def test_githubs_wildcards_become_its_hosts():
+    """gist.github.com and the like would let an agent send files out (audit H8)."""
+    store = _Store({"net_allow": "github.com,*.github.com,*.githubusercontent.com,odoo.com"})
+    items = AiSection.net_allow.fget(store).split(",")
+    assert "*.github.com" not in items and "*.githubusercontent.com" not in items
+    assert {"api.github.com", "raw.githubusercontent.com"} <= set(items)
+    assert "gist.github.com" not in items
+    assert not {"*.github.com", "*.githubusercontent.com"} & set(DEFAULT_NET_ALLOW)

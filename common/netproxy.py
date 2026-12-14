@@ -58,7 +58,34 @@ PLACEHOLDER_TOKEN = "odev-proxied"  # noqa: S105 - deliberately not a secret
 """What `gh` and `git` hold in the sandbox: the proxy replaces it with the real token."""
 
 GITHUB_HOSTS = ("github.com", "api.github.com", "uploads.github.com")
-"""Hosts whose TLS the proxy opens to put the profile's GitHub token on the requests."""
+"""Hosts whose TLS the proxy opens: to put the profile's GitHub token on the requests, and to see
+to which owner a request writes, whatever token it carries (see `github_request_writes`)."""
+
+_GRAPHQL_MUTATION = re.compile(r"\bmutation\b")
+
+
+def github_request_writes(method: str, host: str, target: str, body: bytes | None) -> bool:
+    """Whether a GitHub request changes something (a push, an issue, a gist…), rather than reads.
+
+    A write to an owner the user did not choose is a way out for data: a repository, an issue
+    or a gist of the attacker's, with a token of the attacker's that came in the prompt. A
+    GraphQL request whose body was not read (too big) counts as a write.
+    """
+    if method.upper() in ("GET", "HEAD", "OPTIONS"):
+        return False
+    path = target.split("?", 1)[0]
+    if host == "github.com" and path.endswith("/git-upload-pack"):
+        return False  # a fetch, sent as a POST
+    if host == "api.github.com" and path == "/graphql":
+        if body is None:
+            return True
+        try:
+            query = json.loads(body).get("query", "")
+        except (ValueError, UnicodeDecodeError, AttributeError):
+            return True
+        return not isinstance(query, str) or bool(_GRAPHQL_MUTATION.search(query))
+    return True
+
 
 _GITHUB_REMOTE_RE = re.compile(r"github\.com[:/]([^/\s]+)/[^/\s]+", re.IGNORECASE)
 _GITHUB_RESERVED_PATHS = frozenset(
@@ -345,6 +372,18 @@ def valid_host(host: str) -> bool:
     return bool(_HOST_NAME.fullmatch(host)) or _ip_literal(host)
 
 
+_GRANT = re.compile(r"(?:github\.com/[a-z0-9][a-z0-9-]{0,38}|[a-z0-9_][a-z0-9_.-]{0,252}(?::[0-9]{1,5})?)")
+
+
+def valid_grant(host: str) -> bool:
+    """Whether ``host`` may be granted or saved as allowed: one host, with a port, or a GitHub owner.
+
+    Never a pattern, a list or anything a prompt could render: a ``*`` or a ``,`` saved as
+    "always" would allow every host.
+    """
+    return bool(_GRANT.fullmatch(host)) or _ip_literal(host)
+
+
 def _host_local(address: str) -> bool:
     """Return whether ``address`` is the host itself or its link (loopback, link-local, cloud metadata...)."""
     try:
@@ -354,17 +393,35 @@ def _host_local(address: str) -> bool:
     return ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast
 
 
+_SHARED_ADDRESS_SPACE = ipaddress.ip_network("100.64.0.0/10")
+
+
+def _inside(address: str) -> bool:
+    """Return whether ``address`` is the host or a machine of its networks rather than the internet.
+
+    Loopback, link-local, private (192.168/16, 10/8, 172.16/12, fc00::/7) and the carrier-grade
+    range of VPNs (100.64/10): a name allowed for the internet must not lead there.
+    """
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0].strip("[]"))
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return _host_local(str(ip)) or ip.is_private or ip in _SHARED_ADDRESS_SPACE
+
+
 def _connect_upstream(host: str, port: int, timeout: float = 15.0) -> socket.socket:
     """Connect to ``(host, port)`` with Happy Eyeballs so a stalled IPv6 route falls back to IPv4 fast.
 
-    A name allowed for the outside that resolves to the host itself (DNS rebinding, a name the
-    agent controls) would reach the services listening on the host's loopback: such addresses
-    are dropped. An address the user allowed as such, or ``localhost``, is used as asked.
+    A name allowed for the outside that resolves to the host itself or a machine of its networks
+    (DNS rebinding, a name the agent controls) would reach the services listening there: such
+    addresses are dropped. An address the user allowed as such, or ``localhost``, is used as asked.
     """
     infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
     name = host.lower().rstrip(".")
     if not _ip_literal(host) and name != "localhost" and not name.endswith(".localhost"):
-        infos = [info for info in infos if not _host_local(info[4][0])]
+        infos = [info for info in infos if not _inside(info[4][0])]
     if not infos:
         raise OSError(f"getaddrinfo returned no outside address for {host}:{port}")
     first_family = infos[0][0]
@@ -563,6 +620,70 @@ def _relay_response(upstream: socket.socket, client: socket.socket, head_only: b
     if head_only or status in (204, 304):
         return
     _copy_body(reader, {n.lower(): v for n, v in headers}, client, until_eof=True)
+
+
+_TLS_HANDSHAKE = 0x16
+_CLIENT_HELLO = 0x01
+_SERVER_NAME = 0x0000
+_TLS_RECORD_MAX = 5 + (1 << 14) + 2048
+
+
+def tls_server_name(record: bytes) -> str | None:
+    """Return the server name (SNI) of a TLS ClientHello record, or None when it names none."""
+    try:
+        if record[0] != _TLS_HANDSHAKE or record[5] != _CLIENT_HELLO:
+            return None
+        i = 5 + 4 + 2 + 32  # record header, handshake header, version, random
+        i += 1 + record[i]  # session id
+        i += 2 + int.from_bytes(record[i : i + 2], "big")  # cipher suites
+        i += 1 + record[i]  # compression methods
+        end = i + 2 + int.from_bytes(record[i : i + 2], "big")
+        i += 2
+        while i + 4 <= end:
+            kind, size = int.from_bytes(record[i : i + 2], "big"), int.from_bytes(record[i + 2 : i + 4], "big")
+            i += 4
+            if kind == _SERVER_NAME:
+                # server_name_list: length (2), then name_type (1, 0 = host name), length (2), name.
+                if record[i + 2] != 0:
+                    return None
+                length = int.from_bytes(record[i + 3 : i + 5], "big")
+                return record[i + 5 : i + 5 + length].decode("ascii")
+            i += size
+    except (IndexError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def _check_server_name(client: socket.socket, rest: bytes, host: str) -> tuple[bytes, str | None]:
+    """Read the client's first TLS record; return it and why it may not go on, if it may not.
+
+    A tunnel to port 443 must carry TLS for ``host``: its ClientHello names ``host``, or names
+    nothing when ``host`` is an address.
+    """
+    data = rest
+    client.settimeout(15)
+    try:
+        while len(data) < 5 or len(data) < 5 + int.from_bytes(data[3:5], "big"):  # noqa: PLR2004 - record header
+            if (
+                (data and data[0] != _TLS_HANDSHAKE)
+                or len(data) > _TLS_RECORD_MAX
+                or not (chunk := client.recv(BUFFER))
+            ):
+                break
+            data += chunk
+    except OSError:
+        return data, "no TLS handshake came"
+    finally:
+        with contextlib.suppress(OSError):
+            client.settimeout(None)
+    if not data or data[0] != _TLS_HANDSHAKE:
+        return data, "not TLS"
+    name = tls_server_name(data)
+    if name is None:
+        return data, None if _ip_literal(host) else "the TLS handshake names no host"
+    if name.lower().rstrip(".") != host.lower().rstrip("."):
+        return data, f"the TLS handshake is for {name!r}"
+    return data, None
 
 
 def _bad_request(sock: socket.socket) -> None:
@@ -772,7 +893,7 @@ class ApprovalHub:
 
     def _handle_revoke(self, client: socket.socket, host: str) -> None:
         host = host.strip().lower().rstrip(".")
-        if not host:
+        if not valid_grant(host):
             return
         if self.on_revoke:
             self.on_revoke(host)
@@ -780,7 +901,7 @@ class ApprovalHub:
 
     def _handle_grant(self, client: socket.socket, host: str, decision: str) -> None:
         host = host.strip().lower().rstrip(".")
-        if not host or decision not in ("once", "session", "always"):
+        if not valid_grant(host) or decision not in ("once", "session", "always"):
             return
         if self.on_grant:
             self.on_grant(host, decision)
@@ -1396,9 +1517,9 @@ class NetSession:
         self.log_file = self.host_dir / "net.log"
 
         shutil.copyfile(Path(__file__).with_name("netrelay.py"), self.relay_script)
-        self.ca = SessionCA(self.host_dir) if (github_token or github_token_for_org) else None
-        if self.ca:
-            self.ca.write_bundle(self.ca_bundle)
+        # Always: GitHub's TLS is opened to see where a request writes, token or not.
+        self.ca = SessionCA(self.host_dir)
+        self.ca.write_bundle(self.ca_bundle)
 
         self.hub = ApprovalHub(
             self.host_dir / "approve.sock",
@@ -1437,6 +1558,7 @@ class NetSession:
                     "NODE_EXTRA_CA_CERTS": bundle,
                 }
             )
+        if self.github_token or self.github_token_for_org:
             # git asks a credential helper before its first push: give it the placeholder.
             env.update(
                 {
@@ -1612,63 +1734,59 @@ class NetSession:
         self.hub.answer(ask_id, choice)
 
     def _authorize(self, host: str, port: int) -> tuple[bool, str]:
-        decision = self.policy.decide(host)
-        source = "rule"
-        if decision == "ask":
-            if self.audit:
-                self.audited[host] = self.audited.get(host, 0) + 1
-                self._log(f"audit {host}:{port}")
-                self._record_event("audit", host, port, "audit")
-                return True, ""
-            if self.hub.listening:
-                answer = self.hub.ask(host, port)
-                self.policy.record(host, answer)
-                if answer == "always":
-                    with contextlib.suppress(Exception):
-                        self.on_always(host)
-                decision = "deny" if answer == "deny" else "allow"
-                source = answer
-                why = "the user refused it, or did not answer"
-                if answer != "deny":
-                    self._notify_rules()
-            else:
-                prompter = (
-                    self.prompter
-                    if self.prompter is not None
-                    else (detect_local_prompter() if self.interactive else None)
-                )
-                if prompter is None:
-                    self.policy.record(host, "deny")
-                    decision = "deny"
-                    source = "no-client"
-                    why = (
-                        "not in the allowed hosts, and no approval client is available "
-                        "(open Odesk, run `odev ai-net`, or allow it with `odev ai-net allow <host>`)"
-                    )
-                else:
-                    answer = self.hub.ask(
-                        host,
-                        port,
-                        on_fresh=lambda ask_id: threading.Thread(
-                            target=self._run_prompter, args=(prompter, ask_id, host, port), daemon=True
-                        ).start(),
-                    )
-                    self.policy.record(host, answer)
-                    if answer == "always":
-                        with contextlib.suppress(Exception):
-                            self.on_always(host)
-                    decision = "deny" if answer == "deny" else "allow"
-                    source = answer
-                    why = "the user refused it, or did not answer"
-                    if answer != "deny":
-                        self._notify_rules()
-        else:
-            why = "denied by the configuration"
+        # An allowed name is allowed for the web (80, 443): any other port of it is asked about,
+        # and the answer kept for that port only.
+        key = host if port in (80, 443) or "/" in host else f"{host}:{port}"
+        decision = self.policy.decide(key)
+        source, why = "rule", "denied by the configuration"
+        if decision == "ask" and self.audit and _ip_literal(host) and _inside(host):
+            # Audit lets the rest through unasked, never the host or its networks.
+            decision, why = "deny", "the host or its networks, never let through by audit"
+        elif decision == "ask" and self.audit:
+            self.audited[host] = self.audited.get(host, 0) + 1
+            self._log(f"audit {host}:{port}")
+            self._record_event("audit", host, port, "audit")
+            return True, ""
+        elif decision == "ask":
+            decision, source, why = self._ask(host, port, key)
         self._log(f"{decision} {host}:{port}")
         self._record_event(decision, host, port, source)
         if decision != "allow":
             self.blocked[host] = self.blocked.get(host, 0) + 1
         return decision == "allow", why
+
+    def _ask(self, host: str, port: int, key: str) -> tuple[str, str, str]:
+        """Ask the user about ``host`` (through Odesk, `odev ai-net` or a local prompt); return
+        the decision, its source, and why when refused. The answer is remembered for ``key``.
+        """
+        if self.hub.listening:
+            answer = self.hub.ask(host, port)
+        else:
+            prompter = (
+                self.prompter if self.prompter is not None else (detect_local_prompter() if self.interactive else None)
+            )
+            if prompter is None:
+                self.policy.record(key, "deny")
+                return (
+                    "deny",
+                    "no-client",
+                    "not in the allowed hosts, and no approval client is available "
+                    "(open Odesk, run `odev ai-net`, or allow it with `odev ai-net allow <host>`)",
+                )
+            answer = self.hub.ask(
+                host,
+                port,
+                on_fresh=lambda ask_id: threading.Thread(
+                    target=self._run_prompter, args=(prompter, ask_id, host, port), daemon=True
+                ).start(),
+            )
+        self.policy.record(key, answer)
+        if answer == "always":
+            with contextlib.suppress(Exception):
+                self.on_always(key)
+        if answer != "deny":
+            self._notify_rules()
+        return ("deny" if answer == "deny" else "allow"), answer, "the user refused it, or did not answer"
 
     def _handle(self, client: socket.socket) -> None:
         try:
@@ -1698,7 +1816,7 @@ class NetSession:
         if not allowed:
             _refuse(client, host, why)
             return
-        if self.ca and (self.github_token or self.github_token_for_org) and host in GITHUB_HOSTS and port == 443:  # noqa: PLR2004 - HTTPS
+        if self.ca and host in GITHUB_HOSTS and port == 443:  # noqa: PLR2004 - HTTPS
             if rest:
                 # The TLS is opened here, on the socket: bytes the client sent along with the
                 # CONNECT, before the 200, would never reach the handshake and it would hang.
@@ -1722,6 +1840,17 @@ class NetSession:
         upstream.settimeout(None)
         _tune_tcp(upstream)
         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        if port == 443:  # noqa: PLR2004 - HTTPS
+            # The tunnel is for the host that was allowed: a TLS opened to another name (a site
+            # sharing a CDN with it) would reach that one instead.
+            rest, why = _check_server_name(client, rest, host)
+            if why:
+                self._log(f"refused {host}: {why}")
+                self._record_event("deny", host, port, "server name")
+                for sock in (client, upstream):
+                    with contextlib.suppress(OSError):
+                        sock.close()
+                return
         if rest:
             upstream.sendall(rest)
         _splice(client, upstream)
@@ -1747,9 +1876,14 @@ class NetSession:
         path = url.path or "/"
         if url.query:
             path += f"?{url.query}"
+        # The Host the request goes to is the one allowed: another would be served by the same
+        # server under that other name.
         kept = [
-            (n, v) for n, v in headers if n.lower() not in ("connection", "proxy-connection", "proxy-authorization")
+            (n, v)
+            for n, v in headers
+            if n.lower() not in ("connection", "proxy-connection", "proxy-authorization", "host")
         ]
+        kept.insert(0, ("Host", host if port == 80 else f"{host}:{port}"))  # noqa: PLR2004 - HTTP
         try:
             upstream = _connect_upstream(host, port, timeout=15)
         except OSError as e:
@@ -1792,6 +1926,21 @@ class NetSession:
         allowed, _why = self._authorize(f"github.com/{org}", 443)
         return allowed
 
+    def _github_write_allowed(self, org: str | None, target: str) -> bool:
+        """Whether a request may write to ``org`` on GitHub: the folder's own, or the user said yes.
+
+        A gist belongs to no organisation: one written is asked about as ``github.com/gists``.
+        """
+        if target.split("?", 1)[0].startswith("/gists"):
+            allowed, _why = self._authorize("github.com/gists", 443)
+            return allowed
+        if org is None or not _GITHUB_ORG.fullmatch(org):
+            return False
+        if org == self.github_home_org:
+            return True
+        allowed, _why = self._authorize(f"github.com/{org}", 443)
+        return allowed
+
     def _refuse_github(self, tls: ssl.SSLSocket, host: str, org: str | None, request_line: str) -> None:
         """Answer 403 to a GitHub request whose organisation's token was refused, or whose path is ambiguous."""
         self._log(f"github {host} refused: {request_line.rsplit(' ', 1)[0]}")
@@ -1802,7 +1951,7 @@ class NetSession:
 
     def _github(self, client: socket.socket, host: str) -> None:
         """Open the client's TLS, swap the placeholder of its request for the org/profile token, send it to GitHub."""
-        assert self.ca and (self.github_token or self.github_token_for_org)  # noqa: S101 - only called with both
+        assert self.ca  # noqa: S101 - only called with it
         tls = self.ca.server_context(host).wrap_socket(client, server_side=True)
         head, rest = _read_head(tls)
         if not head:
@@ -1827,6 +1976,9 @@ class NetSession:
         target = parts[1] if len(parts) >= 2 else ""  # noqa: PLR2004
         org, allowed = (None, False) if github_path_is_ambiguous(target) else self._request_org(host, target, body)
         if not allowed:
+            self._refuse_github(tls, host, org, request_line)
+            return
+        if github_request_writes(parts[0], host, target, body) and not self._github_write_allowed(org, target):
             self._refuse_github(tls, host, org, request_line)
             return
         token = (self.github_token_for_org(org) if self.github_token_for_org else None) or self.github_token

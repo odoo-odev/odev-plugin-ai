@@ -17,9 +17,12 @@ DEFAULT_NET_ALLOW = tuple(
 RETIRED_NET_ALLOW = {
     "*.googleapis.com": tuple(h for h in DEFAULT_NET_ALLOW if h.endswith(".googleapis.com")),
     "*.googleusercontent.com": (),
+    "*.github.com": tuple(h for h in DEFAULT_NET_ALLOW if h.endswith(".github.com")),
+    "*.githubusercontent.com": tuple(h for h in DEFAULT_NET_ALLOW if h.endswith(".githubusercontent.com")),
 }
 """Former defaults, written to every config on its first run, and what replaces them: all of
-Google's APIs let an agent send files out (Cloud Storage, Drive), only Gemini's are needed."""
+Google's APIs let an agent send files out (Cloud Storage, Drive), only Gemini's are needed; all
+of GitHub's hosts too (gists), only those git, gh and the agents read from are."""
 
 
 class AiSection(Section):
@@ -196,7 +199,12 @@ class AiSection(Section):
         return [p.strip() for p in f"{shared},{own}".split(",") if p.strip()]
 
     def add_net_allow(self, host: str, profile: str | None) -> None:
-        """Allow a host for good, for the profile when there is one."""
+        """Allow a host for good, for the profile when there is one.
+
+        One entry: a ``,`` would add several, and whatever follows it would be read as a pattern.
+        """
+        if not host or any(c in host for c in ",*?[] \t\r\n") or not host.isprintable():
+            raise ValueError(f"{host!r} cannot be allowed: one host name or address only")
         key = f"net_allow_{profile}" if profile else "net_allow"
         current = self.get(key, "") if profile else self.net_allow
         if host not in current.split(","):
