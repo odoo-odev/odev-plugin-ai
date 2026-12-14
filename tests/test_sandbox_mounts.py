@@ -150,3 +150,22 @@ def test_the_filestore_is_never_the_live_one(tmp_path: Path, monkeypatch: pytest
         cmd: list[str] = []
         sandbox._add_system_binds(cmd, tmp_path / "home", tmp_path / "tmp", str(tmp_path), filestore)
         assert _mode(cmd, filestore) == expected
+
+
+@pytest.mark.parametrize("filtered", [True, False])
+def test_the_resolver_socket_is_never_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filtered: bool) -> None:
+    """systemd-resolved's socket answers lookups whatever the network: a way out (audit H9)."""
+    monkeypatch.setattr(BwrapSandbox, "odev", None)
+    monkeypatch.setattr(
+        bwrap, "Chrome", lambda odev: SimpleNamespace(provision=lambda: None, get_wrapper=lambda **k: None)
+    )
+    cmd: list[str] = []
+    BwrapSandbox.__new__(BwrapSandbox)._add_system_binds(
+        cmd, tmp_path / "home", tmp_path / "tmp", str(tmp_path), None, filtered=filtered
+    )
+    assert "/run/systemd/resolve" not in cmd
+    assert not any("stub-resolv" in a and cmd[i - 1] == "--symlink" for i, a in enumerate(cmd))
+    if filtered or not Path("/etc/resolv.conf").resolve().is_file():
+        assert "/etc/resolv.conf" not in cmd
+    else:
+        assert _mode(cmd, Path("/etc/resolv.conf")) == "--ro-bind"

@@ -196,8 +196,14 @@ class BwrapSandbox(Sandbox):
         guest_home = "/tmp/pre-commit"  # noqa: S108 - sandbox_tmp, as the guest sees it
         cmd.extend(["--ro-bind", str(cache), str(cache), "--setenv", "PRE_COMMIT_HOME", guest_home])
 
-    def _add_system_binds(
-        self, cmd: list[str], host_home: Path, sandbox_tmp: Path, cwd: str, odoo_filestore: Path | None = None
+    def _add_system_binds(  # noqa: PLR0913 - the parts of the spec the system binds depend on
+        self,
+        cmd: list[str],
+        host_home: Path,
+        sandbox_tmp: Path,
+        cwd: str,
+        odoo_filestore: Path | None = None,
+        filtered: bool = False,
     ) -> None:
         """Add standard system and network-related binds to the command.
 
@@ -239,12 +245,15 @@ class BwrapSandbox(Sandbox):
         self._add_runtime_binds(cmd)
         if not chrome_bound:
             cmd.extend(["--ro-bind-try", "/opt/google/chrome", "/opt/google/chrome"])
+        # Name resolution: never the folder of systemd-resolved, whose socket answers lookups
+        # whatever the network namespace, a way out the proxy would not see. With the proxy,
+        # nothing (it resolves the names itself); without it, the resolver's file alone.
+        resolv_conf = Path("/etc/resolv.conf").resolve()
+        if not filtered and resolv_conf.is_file():
+            cmd.extend(["--ro-bind", str(resolv_conf), "/etc/resolv.conf"])
         cmd.extend(
             [
                 "--ro-bind",
-                "/run/systemd/resolve",
-                "/run/systemd/resolve",
-                "--ro-bind",
                 "/etc/hosts",
                 "/etc/hosts",
                 "--ro-bind",
@@ -274,9 +283,6 @@ class BwrapSandbox(Sandbox):
                 "--ro-bind-try",
                 str(host_home / ".local/share/fonts"),
                 str(host_home / ".local/share/fonts"),
-                "--symlink",
-                "../run/systemd/resolve/stub-resolv.conf",
-                "/etc/resolv.conf",
                 "--ro-bind",
                 "/usr",
                 "/usr",
@@ -502,7 +508,9 @@ class BwrapSandbox(Sandbox):
                     top_dirs.add(td)
 
         self._prepare_odev_config(spec.playground, host_home)
-        self._add_system_binds(cmd, host_home, spec.sandbox_tmp, spec.cwd, spec.odoo_filestore)
+        self._add_system_binds(
+            cmd, host_home, spec.sandbox_tmp, spec.cwd, spec.odoo_filestore, filtered=spec.net is not None
+        )
         if spec.net is None:
             cmd.append("--share-net")
         else:
