@@ -27,9 +27,8 @@ from .base import (
     pre_commit_cache,
     seed_pre_commit_home,
     shielded_pre_commit_cache,
-    walk_git_entries,
 )
-from .git_aftercare import aftercare, protected_git_dirs, report
+from .git_aftercare import protected_git_dirs
 
 
 logger = logging.getLogger(__name__)
@@ -604,21 +603,7 @@ class BwrapSandbox(Sandbox):
             logger.error(f"Failed to run {self.cli}: {e}")
             returncode = 1
         finally:
-            self._end_pg(spec)
-            try:
-                writable = [src for src, _dst, ro, _primary in spec.final_binds if not ro]
-                report(aftercare(writable, getattr(self, "_git_protected", set()), walk_git_entries))
-            except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
-                logger.warning(f"Could not check the git repositories the agent made: {e}")
-            try:
-                self._write_back_logins(spec.playground, host_home)
-            except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
-                logger.warning(f"Could not save the renewed login of the agent: {e}")
-            try:
-                self._rescue_home_files(spec.playground, home_before)
-            except Exception as e:  # noqa: BLE001 - a failed rescue must not keep the cleanup below from running
-                logger.warning(f"Could not look for files left in the temporary home of the agent: {e}")
-            self._cleanup_paths([spec.playground, spec.sandbox_tmp, spec.proxy_dir, spec.pg_data_dir])
+            self._after_session(spec, host_home, home_before)
 
         return returncode == 0
 

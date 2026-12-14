@@ -1,31 +1,38 @@
 """macOS sandbox backend backed by Seatbelt (`sandbox-exec`).
 
-Generates an SBPL profile from the `ExecutionSpec` binds and runs the agent
-through `sandbox-exec -f profile.sb`. Secrets are passed via a 0600 env file
-sourced by a tiny launcher script, mirroring how the bwrap backend keeps
-secrets out of `ps`.
+Generates an SBPL profile from the `ExecutionSpec` and runs the agent through
+`sandbox-exec -f profile.sb`. Secrets are passed via a 0600 env file sourced by a
+tiny launcher script, mirroring how the bwrap backend keeps secrets out of `ps`.
 
-Profile model: PERMISSIVE BASELINE WITH TARGETED DENIES (matches the model
-used by Codex CLI / Claude Code on macOS). See `_build_profile` for the
-exact policy.
+Profile model: FILES AND NETWORK DENIED BY DEFAULT, the rest allowed.
 
-Important caveats vs. bwrap:
-- Seatbelt cannot HIDE files; it can only deny operations. Non-allowed paths
-  return EPERM, but their existence/metadata may still be observable through
-  parent-directory listings.
-- There is no namespace unsharing: there's a single host filesystem with
-  per-process MAC checks.
-- A strict (deny default) allowlist for non-file primitives is impractical:
-  Cocoa/Foundation apps deadlock silently on `mach_msg` to system daemons
-  rather than failing fast. Non-file ops are therefore allowed broadly; the
-  security boundary is enforced via file-write* deny rules.
+- Files: nothing is read or written unless listed: the system, the tools the
+  agent runs (read-only), the folders of the run, the session's temporary home
+  and scratch folder. ``HOME`` is the temporary home, as on Linux: the agent's
+  configuration is a copy there, its conversations are links to their folder.
+- Network: only the session's proxy, on the host's loopback with a password of
+  its own (see ``NetSession(loopback=True)``), the PostgreSQL socket of the
+  session, and the loopback (an Odoo the agent starts, and Chrome reaching it).
+
+Caveats vs. bwrap:
+- Seatbelt cannot HIDE files; metadata (names, sizes) stays readable everywhere,
+  as path lookups need it.
+- No namespaces: the loopback is the host's. A service listening there is
+  reachable from the sandbox.
+- Other operations (mach lookups, IPC) stay allowed: Cocoa/Foundation deadlock
+  silently on `mach_msg` to system daemons rather than failing fast. A daemon
+  reached that way could act outside the profile (the Keychain does, for logins).
+
+Not run until it has been checked on a Mac: see `SeatbeltSandbox.check_support`.
 """
 
 import contextlib
 import os
 import shlex
+import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 from odev.common.console import console
@@ -36,9 +43,8 @@ from .base import (
     ExecutionSpec,
     Sandbox,
     collect_git_protection_binds,
-    seed_pre_commit_home,
-    shielded_pre_commit_cache,
 )
+from .git_aftercare import protected_git_dirs
 
 
 logger = logging.getLogger(__name__)
@@ -47,9 +53,12 @@ logger = logging.getLogger(__name__)
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
 MACOS_NOT_CONFINED = (
-    "The AI sandbox does not protect your files on macOS yet: the agent could read all of them "
-    "and reach any website. It is turned off until that is fixed. Use a Linux computer meanwhile."
+    "The AI sandbox is not available on macOS yet: its protection of your files and network has "
+    "not been checked on a Mac. Use a Linux computer meanwhile."
 )
+
+TRY_ENV = "ODEV_AI_MACOS_SANDBOX_TRY"
+"""Set to 1 to run the macOS sandbox while it is being checked (see the README)."""
 
 SIGABRT_EXIT_CODE = 134
 """Exit code of an agent killed by SIGABRT.
@@ -64,28 +73,42 @@ to read.
 # Sandbox policy — keep these lists self-explanatory; they ARE the policy.
 # ---------------------------------------------------------------------------
 
-#: Absolute paths the agent must never modify. Modifying any of these would
-#: compromise the host OS (system binaries, frameworks, package managers).
-DENY_SYSTEM_SUBPATHS: tuple[str, ...] = (
+#: System paths the agent reads (never writes): the OS, its frameworks and tools, and the
+#: package managers' prefixes (Homebrew, MacPorts).
+READ_SYSTEM_SUBPATHS: tuple[str, ...] = (
     "/System",
     "/Library",
     "/usr",
     "/bin",
     "/sbin",
     "/Applications",
-    "/private/etc",
-    "/private/var/db",
-    "/private/var/log",
     "/opt",
+    "/private/etc",
+    "/private/var/db/timezone",
+    "/private/var/db/dyld",
+    "/private/var/select",
+    "/dev",
+)
+
+#: Single system files read through a link (``/etc`` is ``/private/etc``).
+READ_SYSTEM_LITERALS: tuple[str, ...] = ("/", "/etc", "/var", "/tmp", "/private", "/private/var")  # noqa: S108
+
+#: The user's tools, read-only: what Linux binds read-only into the sandbox's home.
+READ_HOME_RELATIVE: tuple[str, ...] = (
+    ".gitconfig",
+    ".npm-global",
+    ".local/bin",
+    ".local/share/claude",
+    ".opencode/bin",
+    ".rustup",
+    ".cargo/bin",
 )
 
 #: Paths under $HOME that hold credentials, browsing history, or private
-#: communications. Resolved relative to the running user's home dir.
+#: communications: never read nor written, whatever folder of the run holds them.
 #:
-#: NOTE: ~/Library/Keychains is INTENTIONALLY NOT here. macOS apps (claude,
-#: agy, …) authenticate to their LLM provider via Keychain; blocking
-#: writes silently breaks /login flows. The Keychain has its own per-app
-#: ACL system anyway.
+#: NOTE: ~/Library/Keychains is not readable either: the agents log in through
+#: the Keychain daemon (securityd), which the profile lets them reach.
 DENY_USER_SECRETS_RELATIVE: tuple[str, ...] = (
     ".ssh",
     ".aws",
@@ -96,19 +119,11 @@ DENY_USER_SECRETS_RELATIVE: tuple[str, ...] = (
     ".pypirc",
     ".npmrc",
     "Library/Cookies",
+    "Library/Keychains",
     "Library/Mail",
     "Library/Messages",
     "Library/Safari",
-    # Git's global config: git on the host runs the commands it names (core.sshCommand…).
-    ".gitconfig",
-    ".config/git",
     *PROTECTED_DESK_DIRS_RELATIVE,
-)
-
-#: Subpaths the agent ALWAYS gets RW access to, regardless of the spec.
-ALWAYS_RW_SUBPATHS: tuple[str, ...] = (
-    "/private/tmp",
-    "/tmp",  # noqa: S108 - a subpath the profile allows writes to, not a file this writes
 )
 
 #: Literal device nodes / pipes the agent ALWAYS gets RW access to. Standard
@@ -182,9 +197,11 @@ class SeatbeltSandbox(Sandbox):
 
     @classmethod
     def check_support(cls) -> tuple[bool, str]:
-        # The profile still allows by default: the agent would read every file of the user and
-        # reach any host. No run until it denies by default and has been checked on a Mac.
-        return False, MACOS_NOT_CONFINED
+        # The profile denies by default, but has not been run on a Mac yet: a rule too wide would
+        # go unseen. Off for everyone until then, but for whoever tries it on purpose.
+        if os.environ.get(TRY_ENV) != "1":
+            return False, MACOS_NOT_CONFINED
+        return _check_seatbelt_support()
 
     @classmethod
     def check_seatbelt(cls) -> tuple[bool, str]:
@@ -193,11 +210,10 @@ class SeatbeltSandbox(Sandbox):
 
     def _platform_note(self) -> str:
         return (
-            "On macOS, the Seatbelt backend uses a permissive baseline with targeted denies "
-            "(matches Codex CLI's model). The agent CAN read your files and CAN write to "
-            "most of $HOME. The agent CANNOT write to: the OS, /Applications, /opt/homebrew, "
-            "~/.ssh, ~/.aws, ~/.gnupg, ~/.docker, ~/.kube, "
-            "~/Library/{Cookies,Mail,Messages,Safari}, or .netrc/.pypirc/.npmrc."
+            "On macOS, the Seatbelt backend denies files and network by default: the agent reads the "
+            "system, its tools and the folders of this run, writes only to those folders and its temporary "
+            "home, and reaches the internet only through the network filter. Unlike on Linux, it can still "
+            "reach the services listening on this machine's loopback, and see the names and sizes of files."
         )
 
     # --- helpers -------------------------------------------------------------
@@ -230,92 +246,88 @@ class SeatbeltSandbox(Sandbox):
         wrapper.chmod(0o755)
         return wrapper
 
-    def _collect_rw_paths(
-        self,
-        spec: ExecutionSpec,
-    ) -> tuple[list[str], list[str]]:
-        """Compute the (rw_subpaths, rw_literals) the agent legitimately needs.
-
-        Sourced from:
-        - the always-RW constants (sandbox tmp scratch, devnodes);
-        - the spec's RW binds (workspace + extra_bind_dirs the user passed);
-        - agent state dirs/files (~/.claude, ~/.cache, …);
-        - the ephemeral postgres socket + data dir, when applicable;
-        """
-        rw_raw: list[str | Path] = [
-            spec.sandbox_tmp,
-            spec.playground,
-            *ALWAYS_RW_SUBPATHS,
+    def _collect_paths(self, spec: ExecutionSpec, host_home: Path) -> tuple[list[str], list[str], list[str]]:
+        """Return what the agent reads only, what it reads and writes, and the device nodes it writes."""
+        read: list[str | Path] = [
+            *READ_SYSTEM_SUBPATHS,
+            *(host_home / rel for rel in READ_HOME_RELATIVE),
+            # odev's Python and the active virtualenv: the agent runs them.
+            sys.prefix,
+            *([spec.active_venv_path] if spec.active_venv_path else []),
+            *spec.agent_ro_dirs,
+            # No throwaway layer on macOS: read-only, except the cache (see `_link_home`).
+            *(d for d in spec.agent_overlay_dirs if d != host_home / ".cache"),
+            *([spec.odoo_filestore] if spec.odoo_filestore else []),
         ]
-        rw_literals: list[str | Path] = list(ALWAYS_RW_LITERALS)
-
+        if spec.net is not None:
+            read.append(spec.net.shared_dir)  # its CA bundle
+        if executable := shutil.which(str(spec.agent_cmd[0])) if spec.agent_cmd else None:
+            read.append(Path(executable).resolve().parent)
+        write: list[str | Path] = [spec.sandbox_tmp, spec.playground, *spec.agent_dirs]
         for src, dst, ro, _primary in spec.final_binds:
-            if not ro:
-                rw_raw.extend([dst, src])
-
-        rw_raw.extend(spec.agent_dirs)
-
+            (read if ro else write).extend([src, dst])
         if spec.pg_process is not None:
             # The socket's folder only: the data dir holds the cluster's configuration (pg_hba.conf,
             # archive_command...), which the postgres running on the host would obey.
-            rw_raw.append(spec.proxy_dir)
+            write.append(spec.proxy_dir)
+        return _expand_paths(read), _expand_paths(write), _expand_paths(list(ALWAYS_RW_LITERALS))
 
-        return _expand_paths(rw_raw), _expand_paths(rw_literals)
+    @staticmethod
+    def _link_home(spec: ExecutionSpec, host_home: Path) -> None:
+        """Link the agent's folders of the real home into its temporary one, where it looks for them.
 
-    def _build_profile(
-        self,
-        spec: ExecutionSpec,
-        host_home: Path,
-        chrome_wrapper: Path,
-        secrets_file: Path | None,
-        launcher: Path,
-    ) -> str:
-        """Generate the SBPL profile for this execution.
-
-        See module docstring for the policy rationale and the module-level
-        DENY_*/ALWAYS_RW_* constants for the actual policy lists.
+        ``HOME`` is the temporary home: its conversations, the skills and the tools of the home
+        (bound in place on Linux) are links to the real folders, which the profile allows.
         """
-        rw_subpaths, rw_lit = self._collect_rw_paths(spec)
-        deny_system = _expand_paths(list(DENY_SYSTEM_SUBPATHS))
-        deny_secrets = _expand_paths([host_home / rel for rel in DENY_USER_SECRETS_RELATIVE])
+        cache = host_home / ".cache"
+        for d in [*spec.agent_dirs, *spec.agent_ro_dirs, *spec.agent_overlay_dirs]:
+            if d == cache or not d.is_relative_to(host_home):
+                continue
+            link = spec.playground / d.relative_to(host_home)
+            if link.exists() or link.is_symlink():
+                continue
+            with contextlib.suppress(OSError):
+                link.parent.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(d, target_is_directory=True)
 
+    def _build_profile(self, spec: ExecutionSpec, host_home: Path) -> str:
+        """Generate the SBPL profile for this execution (see the module docstring)."""
+        read, write, devices = self._collect_paths(spec, host_home)
+        secrets = _expand_paths([host_home / rel for rel in DENY_USER_SECRETS_RELATIVE])
         lines: list[str] = [
             "(version 1)",
-            ";; Permissive baseline — everything allowed by default. Strictness",
-            ";; comes from targeted (deny file-write* ...) rules below. This",
-            ";; matches the model used by Codex CLI / Claude Code on macOS.",
+            ";; Everything but files and the network: Apple's frameworks deadlock on a denied mach_msg.",
             "(allow default)",
-            "",
-            ";; --- Block writes to the OS itself --------------------------",
+            "(deny file-read* file-write*)",
+            ";; Names and sizes, for path lookups (realpath, getcwd).",
+            "(allow file-read-metadata)",
         ]
-        lines.extend(f"(deny file-write* (subpath {_sbpl_quote(p)}))" for p in deny_system)
-
-        lines.append("")
-        lines.append(";; --- Re-allow writes the agent legitimately needs -----------")
-        lines.append(";; (these override the broader denies above for paths inside them)")
-        lines.extend(f"(allow file-write* (literal {_sbpl_quote(lit)}))" for lit in rw_lit)
-        lines.extend(f"(allow file-write* (subpath {_sbpl_quote(p)}))" for p in rw_subpaths)
-
-        lines.append("")
-        lines.append(";; --- Block writes to user credentials & private comms -------")
-        lines.append(";; (after the allows: the last matching rule wins, so a writable parent")
-        lines.append(";; folder, the home or ~/.config, can never lift them)")
-        lines.extend(f"(deny file-write* (subpath {_sbpl_quote(p)}))" for p in deny_secrets)
-        if pre_commit := shielded_pre_commit_cache(host_home, spec.agent_dirs):
-            # Its hook environments run on the host at the next commit: the agent uses a copy.
-            lines.extend(f"(deny file-write* (subpath {_sbpl_quote(p)}))" for p in _expand_paths([pre_commit]))
-
-        git_ro_binds = [(src, dst) for src, dst, ro in collect_git_protection_binds(spec.final_binds) if ro]
-        if git_ro_binds:
-            lines.append("")
-            lines.append(";; --- Block writes to git hooks and config ------------------")
-            for src, dst in git_ro_binds:
+        lines.extend(f"(allow file-read* (literal {_sbpl_quote(p)}))" for p in READ_SYSTEM_LITERALS)
+        lines.extend(f"(allow file-read* (subpath {_sbpl_quote(p)}))" for p in read)
+        lines.extend(f"(allow file-read* file-write* (literal {_sbpl_quote(p)}))" for p in devices)
+        lines.extend(f"(allow file-read* file-write* (subpath {_sbpl_quote(p)}))" for p in write)
+        lines.append(";; Last: the last matching rule wins, no folder of the run lifts these.")
+        lines.extend(f"(deny file-read* file-write* (subpath {_sbpl_quote(p)}))" for p in secrets)
+        for src, dst, ro in collect_git_protection_binds(spec.final_binds):
+            if ro:
                 rule = "subpath" if src.is_dir() else "literal"
-                lines.extend(
-                    f"(deny file-write* ({rule} {_sbpl_quote(expanded)}))" for expanded in _expand_paths([dst])
-                )
-
+                lines.extend(f"(deny file-write* ({rule} {_sbpl_quote(p)}))" for p in _expand_paths([dst]))
+        lines.extend(self._network_rules(spec))
         return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _network_rules(spec: ExecutionSpec) -> list[str]:
+        """Without the filter, the network as the host has it; with it, the proxy and the loopback only."""
+        if spec.net is None:
+            return []
+        rules = [
+            "(deny network-outbound)",
+            # The loopback: the proxy, an Odoo the agent starts and the Chrome of its tours.
+            '(allow network-outbound (remote ip "localhost:*"))',
+        ]
+        if spec.pg_process is not None:
+            rules.append(f"(allow network-outbound (remote unix-socket (subpath {_sbpl_quote(str(spec.proxy_dir))})))")
+        return rules
 
     def _write_secrets(self, sandbox_tmp: Path, secrets: list[tuple[str, str]]) -> Path | None:
         """Write secrets to a 0600 env file. Returns the path or None if no secrets."""
@@ -393,10 +405,8 @@ class SeatbeltSandbox(Sandbox):
         if spec.pg_process is not None:
             env["PGHOST"] = str(spec.proxy_dir)
 
-        if pre_commit := shielded_pre_commit_cache(host_home, spec.agent_dirs):
-            # Read-only below (see `_build_profile`): a throwaway cache of its own, in sandbox_tmp.
-            env["PRE_COMMIT_HOME"] = str(seed_pre_commit_home(pre_commit, spec.sandbox_tmp / "pre-commit"))
-
+        # The temporary home, as on Linux: the configuration copied there, the rest linked.
+        env["HOME"] = str(spec.playground)
         self._prepare_odev_config(spec.playground, host_home)
         self._prepare_agent_config(
             spec.playground,
@@ -406,9 +416,12 @@ class SeatbeltSandbox(Sandbox):
             host_home,
         )
 
+        self._link_home(spec, host_home)
+        self._git_protected = protected_git_dirs(collect_git_protection_binds(spec.final_binds))
+
         secrets_file = self._write_secrets(spec.sandbox_tmp, spec.secrets)
         launcher = self._write_launcher(spec.sandbox_tmp, secrets_file, env, spec.cwd)
-        profile = self._build_profile(spec, host_home, chrome_wrapper, secrets_file, launcher)
+        profile = self._build_profile(spec, host_home)
         profile_path = spec.sandbox_tmp / "profile.sb"
         profile_path.write_text(profile)
         profile_path.chmod(0o600)
@@ -453,6 +466,7 @@ class SeatbeltSandbox(Sandbox):
 
         returncode = 0
         keep_artifacts = False
+        home_before = self._snapshot_files(spec.playground)
         try:
             bash.run(full_cmd)
         except subprocess.CalledProcessError as error:
@@ -488,12 +502,8 @@ class SeatbeltSandbox(Sandbox):
             # the agent came back with.
             with contextlib.suppress(OSError):
                 secrets_file.unlink(missing_ok=True)
-        self._end_pg(spec)
-        if keep_artifacts:
-            # Drop everything except sandbox_tmp (where profile/launcher live).
-            self._cleanup_paths([spec.playground, spec.proxy_dir, spec.pg_data_dir])
-        else:
-            self._cleanup_paths([spec.playground, spec.sandbox_tmp, spec.proxy_dir, spec.pg_data_dir])
+        # On a failure, sandbox_tmp (the profile, the launcher) is kept to re-run it by hand.
+        self._after_session(spec, host_home, home_before, keep_scratch=keep_artifacts)
 
         return returncode == 0
 

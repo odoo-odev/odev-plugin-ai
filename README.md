@@ -73,8 +73,13 @@ nothing: the sandbox there reaches the Keychain.
 
 The plugin adds standalone commands and enhances three existing `odev` commands with an `--ai` flag. All of them
 launch a CLI AI agent sandboxed with `bwrap`, pre-loaded with the relevant [skills](#skills).
-**macOS is turned off for now**: its sandbox (`sandbox-exec`) still let the agent read every file and reach any
-host; it comes back once it denies by default. Inside the sandbox, `.git/hooks`, `.git/config`, worktree `.git` pointers and `commondir` files, and
+**macOS is turned off for now**, until its new sandbox has been checked on a Mac. That sandbox (`sandbox-exec`) denies
+files and network by default: the agent reads the system, its tools and the folders of the run, writes only to those
+folders and a temporary home, and goes out only through the network filter (on a loopback port that wants a password
+of the session's). Unlike Linux, it still reaches what listens on the Mac's loopback and sees file names and sizes.
+To check it, run once with `ODEV_AI_MACOS_SANDBOX_TRY=1` and go through: the agent starts and logs in, reads and
+writes the work folder, cannot read `~/Documents` or `~/.ssh`, cannot reach a host that is not allowed, an Odoo server
+and a browser tour run; `ODEV_AI_SANDBOX_DEBUG=1` shows each step. Inside the sandbox, `.git/hooks`, `.git/config`, worktree `.git` pointers and `commondir` files, and
 the global `~/.gitconfig` are mounted read-only to protect the host (git there runs the commands they name), and Odesk's
 own config/storage directories are masked. The git metadata of a worktree living outside the folders opened for the
 agent is read-only too, so `git worktree prune` cannot break it. A repository the agent creates or clones

@@ -105,7 +105,8 @@ def test_seatbelt_keeps_the_pre_commit_cache_unwritable(monkeypatch: pytest.Monk
     spec = ExecutionSpec(
         agent_cmd=["claude"],
         final_binds=[],
-        agent_dirs=[home / ".cache"],
+        agent_dirs=[],
+        agent_overlay_dirs=[home / ".cache"],
         env={},
         secrets=[],
         cwd=str(tmp_path),
@@ -115,10 +116,9 @@ def test_seatbelt_keeps_the_pre_commit_cache_unwritable(monkeypatch: pytest.Monk
         pg_data_dir=tmp_path / "pgdata",
     )
 
-    profile = sandbox._build_profile(
-        spec=spec, host_home=home, chrome_wrapper=tmp_path / "chrome", secrets_file=None, launcher=tmp_path / "l.sh"
-    )
+    profile = sandbox._build_profile(spec=spec, host_home=home)
 
-    deny = f'(deny file-write* (subpath "{cache.resolve()}"))'
-    allow = f'(allow file-write* (subpath "{(home / ".cache").resolve()}"))'
-    assert profile.index(allow) < profile.index(deny)
+    # Its hook environments run on the host at the next commit: the user's cache is out of reach,
+    # the agent gets the empty one of its temporary home.
+    assert str(cache.resolve()) not in profile
+    assert str((home / ".cache").resolve()) not in profile

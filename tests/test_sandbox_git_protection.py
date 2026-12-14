@@ -295,15 +295,9 @@ def test_seatbelt_denies_git_hooks_and_config_after_rw_allow(tmp_path: Path) -> 
         pg_data_dir=tmp_path / "pgdata",
     )
 
-    profile = sandbox._build_profile(
-        spec=spec,
-        host_home=tmp_path / "home",
-        chrome_wrapper=tmp_path / "chrome",
-        secrets_file=None,
-        launcher=tmp_path / "launcher.sh",
-    )
+    profile = sandbox._build_profile(spec=spec, host_home=tmp_path / "home")
 
-    allow_line = f'(allow file-write* (subpath "{workspace.resolve()}"))'
+    allow_line = f'(allow file-read* file-write* (subpath "{workspace.resolve()}"))'
     deny_hooks = f'(deny file-write* (subpath "{(git_dir / "hooks").resolve()}"))'
     deny_config = f'(deny file-write* (literal "{(git_dir / "config").resolve()}"))'
     deny_wt = f'(deny file-write* (literal "{wt_git.resolve()}"))'
@@ -357,15 +351,9 @@ def test_seatbelt_secrets_stay_denied_under_a_writable_parent(tmp_path: Path) ->
         pg_process=object(),
     )
 
-    profile = sandbox._build_profile(
-        spec=spec,
-        host_home=home,
-        chrome_wrapper=tmp_path / "chrome",
-        secrets_file=None,
-        launcher=tmp_path / "launcher.sh",
-    ).splitlines()
+    profile = sandbox._build_profile(spec=spec, host_home=home).splitlines()
 
-    allow_home = profile.index(f'(allow file-write* (subpath "{home.resolve()}"))')
-    deny_ssh = profile.index(f'(deny file-write* (subpath "{(home / ".ssh").resolve()}"))')
+    allow_home = profile.index(f'(allow file-read* file-write* (subpath "{home.resolve()}"))')
+    deny_ssh = profile.index(f'(deny file-read* file-write* (subpath "{(home / ".ssh").resolve()}"))')
     assert allow_home < deny_ssh
     assert not any(str((tmp_path / "pgdata").resolve()) in line for line in profile)

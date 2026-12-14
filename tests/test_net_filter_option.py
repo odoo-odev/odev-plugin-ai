@@ -26,9 +26,9 @@ def test_without_the_option_the_setting_decides() -> None:
 
 
 def test_on_for_one_run_starts_the_filter_over_an_off_setting(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Past the mode check, the filter starts: off Linux, where it cannot run, it says so."""
-    monkeypatch.setattr(sys, "platform", "darwin")
+    """Past the mode check, the filter starts: where it cannot run (Windows), it says so."""
+    monkeypatch.setattr(sys, "platform", "win32")
     warned: list[str] = []
     monkeypatch.setattr("odev.plugins.odev_plugin_ai.common.agent.logger.warning", warned.append)
     assert AgentCLI._start_net_session(_agent("off", "on"), "/w") is None
-    assert warned and "only supported on Linux" in warned[0]
+    assert warned and "only supported on Linux and macOS" in warned[0]

@@ -1,5 +1,6 @@
 """The network filter checks where a connection really goes (audit H7, H8, M1)."""
 
+import base64
 import socket
 import ssl
 
@@ -132,3 +133,40 @@ def test_no_pattern_is_ever_granted_or_saved(host: str) -> None:
 @pytest.mark.parametrize("host", ["example.com", "example.com:8443", "github.com/odoo-ps", "10.0.0.1"])
 def test_a_host_can_be_granted(host: str) -> None:
     assert netproxy.valid_grant(host)
+
+
+def _proxy_request(port: int, request: bytes) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(request)
+        return sock.recv(4096)
+
+
+def test_the_loopback_proxy_of_macos_wants_the_sessions_password() -> None:
+    """On the host's loopback any program could use it: only the agent knows the password."""
+    session = netproxy.NetSession(
+        profile="", allow=[], deny=["*"], github_token=None, cwd="/w", on_always=print, interactive=False, loopback=True
+    )
+    try:
+        env = session.env()
+        assert env["HTTPS_PROXY"] == f"http://odev:{session.loopback_secret}@127.0.0.1:{session.proxy_port}"
+        assert "ODEV_AI_NET_PORTS" not in env
+        assert session.wrap(["claude"]) == ["claude"]
+
+        assert _proxy_request(session.proxy_port, b"CONNECT example.com:443 HTTP/1.1\r\n\r\n").startswith(
+            b"HTTP/1.1 407"
+        )
+        wrong = base64.b64encode(b"odev:guess").decode()
+        answer = _proxy_request(
+            session.proxy_port,
+            f"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {wrong}\r\n\r\n".encode(),
+        )
+        assert answer.startswith(b"HTTP/1.1 407")
+        right = base64.b64encode(f"odev:{session.loopback_secret}".encode()).decode()
+        answer = _proxy_request(
+            session.proxy_port,
+            f"CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {right}\r\n\r\n".encode(),
+        )
+        # Past the password: the filter itself answers (example.com is denied here).
+        assert answer.startswith(b"HTTP/1.1 403")
+    finally:
+        session.stop()

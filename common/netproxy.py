@@ -28,10 +28,12 @@ import datetime
 import fcntl
 import fnmatch
 import functools
+import hmac
 import ipaddress
 import json
 import os
 import re
+import secrets
 import select
 import shutil
 import socket
@@ -684,6 +686,22 @@ def _check_server_name(client: socket.socket, rest: bytes, host: str) -> tuple[b
     if name.lower().rstrip(".") != host.lower().rstrip("."):
         return data, f"the TLS handshake is for {name!r}"
     return data, None
+
+
+def _proxy_password_matches(headers: list[tuple[str, str]], secret: str) -> bool:
+    """Whether a request's Proxy-Authorization carries ``secret`` as its password (basic auth)."""
+    for name, value in headers:
+        if name.lower() != "proxy-authorization":
+            continue
+        scheme, _, credentials = value.strip().partition(" ")
+        if scheme.lower() != "basic":
+            return False
+        try:
+            password = base64.b64decode(credentials.strip(), validate=True).decode().partition(":")[2]
+        except (ValueError, UnicodeDecodeError):
+            return False
+        return hmac.compare_digest(password.encode(), secret.encode())
+    return False
 
 
 def _bad_request(sock: socket.socket) -> None:
@@ -1474,6 +1492,7 @@ class NetSession:
         audit: bool = False,
         interactive: bool = True,
         prompter: Prompter | None = None,
+        loopback: bool = False,
     ):
         self.id = uuid.uuid4().hex[:12]
         self.profile = profile
@@ -1531,6 +1550,12 @@ class NetSession:
         self.server.bind(str(self.out_sock))
         self.server.listen(128)
         threading.Thread(target=self._accept, daemon=True).start()
+        # Without a network namespace of its own (macOS), the sandbox reaches the proxy on the
+        # host's loopback, where any program of the machine could too: a password of the
+        # session's, in the proxy URL the agent gets, keeps them out.
+        self.loopback_server, self.loopback_secret, self.proxy_port = None, "", RELAY_PORT
+        if loopback:
+            self._listen_on_loopback()
         self.publisher = PortPublisher(self.info_file, self.in_sock, {RELAY_PORT}, self._ports_changed)
         self._write_session_file()
         self._stopped = threading.Event()
@@ -1540,13 +1565,16 @@ class NetSession:
 
     def env(self, *, export_github_token: bool = True) -> dict[str, str]:
         """Environment for the sandbox: every client through the relay."""
-        proxy = f"http://127.0.0.1:{RELAY_PORT}"
+        credentials = f"odev:{self.loopback_secret}@" if self.loopback_secret else ""
+        proxy = f"http://{credentials}127.0.0.1:{self.proxy_port}"
         env = {
             **dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"), proxy),
             "NO_PROXY": "localhost,127.0.0.1,::1",
             "no_proxy": "localhost,127.0.0.1,::1",
-            "ODEV_AI_NET_PORTS": str(self.ports_file),
         }
+        if not self.loopback_server:
+            # On the host's own loopback, a port the agent listens on is already the host's.
+            env["ODEV_AI_NET_PORTS"] = str(self.ports_file)
         if self.ca:
             bundle = str(self.ca_bundle)
             env.update(
@@ -1595,7 +1623,9 @@ class NetSession:
         return gh_dir
 
     def wrap(self, agent_cmd: list[str]) -> list[str]:
-        """Run the agent behind the relay, with the system Python."""
+        """Run the agent behind the relay, with the system Python; as is on the host's loopback."""
+        if self.loopback_server:
+            return agent_cmd
         python = shutil.which("python3", path="/usr/bin:/bin") or "python3"
         return [
             python,
@@ -1625,6 +1655,9 @@ class NetSession:
     def stop(self) -> None:
         self._stopped.set()
         self.publisher.stop()
+        if self.loopback_server:
+            with contextlib.suppress(OSError):
+                self.loopback_server.close()
         self.hub.close()
         with contextlib.suppress(OSError):
             self.server.close()
@@ -1788,13 +1821,36 @@ class NetSession:
             self._notify_rules()
         return ("deny" if answer == "deny" else "allow"), answer, "the user refused it, or did not answer"
 
-    def _handle(self, client: socket.socket) -> None:
+    def _listen_on_loopback(self) -> None:
+        """Serve the proxy on a free port of the host's loopback, behind a password of the session's."""
+        self.loopback_secret = secrets.token_urlsafe(24)
+        self.loopback_server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.loopback_server.bind(("127.0.0.1", 0))
+        self.loopback_server.listen(128)
+        self.proxy_port = self.loopback_server.getsockname()[1]
+        threading.Thread(
+            target=_accept_forever, args=(self.loopback_server, self._handle_loopback), daemon=True
+        ).start()
+
+    def _handle_loopback(self, client: socket.socket) -> None:
+        """Serve a client of the loopback port: only one that gives the session's password."""
+        self._handle(client, secret=self.loopback_secret)
+
+    def _handle(self, client: socket.socket, secret: str = "") -> None:
         try:
             head, rest = _read_head(client)
             if not head:
                 client.close()
                 return
             request_line, headers = _split_head(head)
+            if secret and not _proxy_password_matches(headers, secret):
+                with contextlib.suppress(OSError):
+                    client.sendall(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                        b'Proxy-Authenticate: Basic realm="odev"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+                    )
+                client.close()
+                return
             method, target, _version = [*request_line.split(" ", 2), "", ""][:3]
             if method == "CONNECT":
                 self._connect(client, target, rest)

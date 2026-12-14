@@ -390,10 +390,10 @@ class AgentCLI(OdevFrameworkMixin):
                 "your network (databases, routers, printers). Turn it back on with `odev config ai.net_filter on`."
             )
             return None
-        if not sys.platform.startswith("linux"):
+        if not sys.platform.startswith(("linux", "darwin")):
             # On by default: only a filter the user asked for is worth a warning where it cannot run.
             if chosen or self.config.ai.get("net_filter", None):
-                logger.warning("ai.net_filter is only supported on Linux for now: the sandbox keeps the network.")
+                logger.warning("ai.net_filter is only supported on Linux and macOS: the sandbox keeps the network.")
             return None
         repo_path = getattr(getattr(self.config, "odev", None), "repo_path", None)
         cwd_org = detect_github_org(cwd, repo_path=repo_path)
@@ -414,6 +414,8 @@ class AgentCLI(OdevFrameworkMixin):
             on_remove_always=lambda host: self.config.ai.remove_net_allow(host, profile),
             audit=audit,
             interactive=not self.headless,
+            # macOS has no network namespace: the sandbox reaches the proxy on the host's loopback.
+            loopback=sys.platform == "darwin",
         )
         scope_label = f"org {cwd_org}" if cwd_org else (f"profile {profile}" if profile else "")
         kept = self._kept_github_tokens_label(token, org_tokens)

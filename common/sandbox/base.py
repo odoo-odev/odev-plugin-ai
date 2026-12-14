@@ -35,6 +35,7 @@ from odev.common.python import PythonEnv
 from odev.common.version import OdooVersion
 
 from odev.plugins.odev_plugin_ai.common.mcp import SERVERS_FILE
+from odev.plugins.odev_plugin_ai.common.sandbox.git_aftercare import aftercare, report
 
 
 if TYPE_CHECKING:
@@ -576,6 +577,31 @@ class Sandbox(OdevFrameworkMixin, ABC):
         return {
             (Path(dirpath) / name).relative_to(root) for dirpath, _, filenames in os.walk(root) for name in filenames
         }
+
+    def _after_session(
+        self, spec: "ExecutionSpec", host_home: Path, home_before: set[Path], *, keep_scratch: bool = False
+    ) -> None:
+        """What every backend does once the agent has ended, each step whatever the others did.
+
+        Turn off what runs commands in the git repositories the agent made, save the logins it
+        renewed, keep the files it left in its temporary home, then remove the session's folders.
+        """
+        self._end_pg(spec)
+        try:
+            writable = [src for src, _dst, ro, _primary in spec.final_binds if not ro]
+            report(aftercare(writable, getattr(self, "_git_protected", set()), walk_git_entries))
+        except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
+            logger.warning(f"Could not check the git repositories the agent made: {e}")
+        try:
+            self._write_back_logins(spec.playground, host_home)
+        except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
+            logger.warning(f"Could not save the renewed login of the agent: {e}")
+        try:
+            self._rescue_home_files(spec.playground, home_before)
+        except Exception as e:  # noqa: BLE001 - a failed rescue must not keep the cleanup below from running
+            logger.warning(f"Could not look for files left in the temporary home of the agent: {e}")
+        scratch = [] if keep_scratch else [spec.sandbox_tmp]
+        self._cleanup_paths([spec.playground, *scratch, spec.proxy_dir, spec.pg_data_dir])
 
     def _rescue_home_files(self, home: Path, before: set[Path]) -> Path | None:
         """Move the files the agent left in its temporary home to the playground.
