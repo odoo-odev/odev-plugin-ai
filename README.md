@@ -196,6 +196,9 @@ of the first message.
   reads and writes the clipboard, sees the screen and types into your windows; browsers (Odoo tours) run headless
   without it. An agent then cannot read the clipboard itself: with `--clipboard <empty folder>` (Odesk passes it), odev
   puts `xclip`, `wl-paste` and `xsel` stand-ins there that serve only the image Odesk saves in it when you paste one.
+- **Your environment variables**: the agent starts from an empty environment. It gets what odev sets for it, the
+  terminal and locale settings (`TERM`, `LC_*`…) and the agents' own (`ANTHROPIC_*`, `CLAUDE_*`, `GEMINI_*`,
+  `COPILOT_*`, `OPENCODE_*`); cloud keys, passwords and tokens you exported (`AWS_*`, `PGPASSWORD`…) stay out.
 - **Your agents' configuration** (`~/.claude`, `~/.claude.json`, `~/.copilot`, `~/.gemini`…): hooks, plugins, MCP
   servers and trusted folders written there would run the next time you start the agent yourself. The agent gets a
   copy made for the session and thrown away with it, trusted folders included. Two exceptions, plain data: the

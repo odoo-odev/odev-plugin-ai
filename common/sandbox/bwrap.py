@@ -567,7 +567,8 @@ class BwrapSandbox(Sandbox):
 
                 cmd_str = " ".join(shlex.quote(str(x)) for x in cmd[1:])
                 # We use FD 3 for the arguments.
-                full_cmd = f"bwrap --args 3 {cmd_str} 3<{shlex.quote(f.name)}"
+                # --clearenv first: the agent gets the environment built for it, not the user's.
+                full_cmd = f"bwrap --clearenv --args 3 {cmd_str} 3<{shlex.quote(f.name)}"
                 if spec.net is not None:
                     # bwrap writes the sandbox's pid there: the proxy reads its listening ports.
                     full_cmd += f" 4>{shlex.quote(str(spec.net.info_file))}"

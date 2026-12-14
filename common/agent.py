@@ -45,6 +45,22 @@ def odoo_filestore_path(host_home: Path, database: str | None) -> Path | None:
     return host_home / ".local" / "share" / "Odoo" / "filestore" / database
 
 
+INHERITED_ENV = frozenset({"TERM", "COLORTERM", "TERM_PROGRAM", "TZ", "NO_COLOR", "FORCE_COLOR", "LANGUAGE"})
+"""Variables of the user's environment the agent gets as they are: how the terminal looks, nothing secret."""
+
+INHERITED_ENV_PREFIXES = ("LC_", "ANTHROPIC_", "CLAUDE_", "GEMINI_", "COPILOT_", "OPENCODE_")
+"""Families of variables the agent gets too: the locale, and the settings and keys of the agents themselves."""
+
+
+def inherited_env(environ) -> dict[str, str]:
+    """Return what the agent keeps of the user's environment; everything else is left out.
+
+    The sandbox starts from an empty environment: exported cloud keys, database passwords or
+    tokens (AWS_*, PGPASSWORD, VAULT_TOKEN…) never reach the agent, nor whatever it runs.
+    """
+    return {k: v for k, v in environ.items() if k in INHERITED_ENV or k.startswith(INHERITED_ENV_PREFIXES)}
+
+
 class AgentCLI(OdevFrameworkMixin):
     """An execution wrapper for CLI AI agents (claude, agy, copilot).
 
@@ -154,6 +170,7 @@ class AgentCLI(OdevFrameworkMixin):
         env: dict[str, str] = {
             "HOME": str(host_home),
             "USER": host_home.name,
+            "LOGNAME": host_home.name,
             "SHELL": "/bin/bash",
             "LANG": os.environ.get("LANG", "en_US.UTF-8"),
             "PYTHONPATH": str(self.odev.path),
@@ -163,6 +180,7 @@ class AgentCLI(OdevFrameworkMixin):
             "ODEV_NON_INTERACTIVE": "1",
             "AI_SANDBOX": "1",
         }
+        env.update(inherited_env(os.environ))
         if database:
             env["PGDATABASE"] = database
         if (host_home / ".rustup").is_dir():
