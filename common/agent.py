@@ -773,6 +773,35 @@ class AgentCLI(OdevFrameworkMixin):
             return False
         return result.returncode != 0 and "HTTP 401" in result.stderr
 
+    def _gh_login_token(self) -> str | None:
+        """The token of the user's own `gh` login, when there is one and the user agreed to lend it."""
+        choice = self.config.ai.use_gh_login
+        if choice == "no" or (choice == "ask" and (self.headless or self.console.bypass_prompt)):
+            return None
+        try:
+            result = subprocess.run(
+                ["gh", "auth", "token"],  # noqa: S607 - only called once gh was found on PATH
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        token = result.stdout.strip()
+        if result.returncode != 0 or not token or self._github_token_malformed(token):
+            return None
+        if choice == "ask":
+            logger.info(
+                """You are logged in to GitHub with `gh`. The agent can use that login to open pull
+                requests, but it reaches every repository your account can, not only this one's.
+                A token made for the agent is safer: answer no and odev offers to store one."""
+            )
+            choice = "yes" if self.console.confirm("Let the AI agent use your GitHub login?", default=False) else "no"
+            self.config.ai.use_gh_login = choice
+            logger.info("Kept for the next sessions; change it with `odev config ai.use_gh_login ask`.")
+        return token if choice == "yes" else None
+
     def _get_github_token(self, org: str | None = None) -> str | None:
         """Find a GitHub token already set up (by org, profile or default), or offer to configure one."""
         scope = f"api:{org}" if org else self._github_scope
@@ -788,21 +817,11 @@ class AgentCLI(OdevFrameworkMixin):
             except Exception as e:  # noqa: BLE001 - the secret store may raise anything, the token is optional
                 logger.debug(f"Could not retrieve GitHub secret: {e}")
 
-        # Already logged in with `gh auth login`: nothing to ask, whatever the folder's org
-        # (found from its git origin, not chosen). A profile may be another account: it has
-        # its own token, asked for below.
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            if self.profile:
-                raise OSError("a profile does not borrow gh's own login")
-            result = subprocess.run(
-                ["gh", "auth", "token"],  # noqa: S607 - found on PATH just above
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if result.returncode == 0 and (token := result.stdout.strip()) and not self._github_token_malformed(token):
-                return token
+        # Already logged in with `gh auth login`: that login usually reaches every repository of
+        # the account, so it is lent only once the user said yes. A profile may be another
+        # account: it has its own token, asked for below.
+        if not self.profile and (token := self._gh_login_token()):
+            return token
 
         if self.headless or self.console.bypass_prompt or self.config.ai.offer_github_access == "never":
             return None

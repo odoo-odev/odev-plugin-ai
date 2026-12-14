@@ -301,6 +301,9 @@ expiration, only the repositories the agent works on, and only these permissions
 repository of your account. Only stored tokens are used while the agent runs, all read when the session starts:
 a token stored or replaced during a session is used from the next one, and one that cannot be read is reported then.
 odev offers to store the one of the working folder's organisation when the session starts.
+When no token is stored but you are logged in with `gh auth login`, odev asks once whether the agent may use that
+login (`ai.use_gh_login`: `ask`, `yes` or `no`): it usually reaches every repository of your account, so the default
+answer is no, and nothing is lent when nobody can answer. Set it back to `ask` with `odev config ai.use_gh_login ask`.
 
 Store, check or forget the token of an organisation at any time (the token is read on stdin, never from the
 arguments; Odesk uses this too):

@@ -63,6 +63,22 @@ class AiSection(Section):
         self.set("offer_github_access", value)
 
     @property
+    def use_gh_login(self) -> str:
+        """Whether the agent may use your own `gh` login when no GitHub token is stored for it.
+
+        That login usually reaches every repository of your account, unlike a token made for
+        the agent. 'ask' asks the next time an agent starts, 'yes' and 'no' keep the answer.
+        """
+        return self.get("use_gh_login", "ask")
+
+    @use_gh_login.setter
+    def use_gh_login(self, value: str):
+        if value not in ("ask", "yes", "no"):
+            raise ValueError(f"'ai.use_gh_login' must be 'ask', 'yes' or 'no', got {value!r}")
+
+        self.set("use_gh_login", value)
+
+    @property
     def offer_copilot_saved_login(self) -> str:
         """Whether to offer keeping the Copilot login in `~/.copilot`, where the sandbox finds it.
 
