@@ -9,6 +9,7 @@ session, they are turned off, and the user is told.
 """
 
 import os
+import re
 import shutil
 import subprocess
 from collections.abc import Iterable
@@ -40,9 +41,18 @@ _COMMAND_KEYS = frozenset(
         "credential.helper",
         "uploadpack.packobjectshook",
         "web.browser",
+        "interactive.difffilter",
     }
 )
-"""Keys whose value is a command git runs, or a place it runs them from (same list as Odesk's guard)."""
+"""Keys whose value is a command git runs, or a place it runs them from."""
+
+_COMMAND_SECTIONS = ("pager.", "include.", "includeif.", "alias.", "url.", "protocol.", "sendemail.")
+"""Sections turned off whole: commands (an alias can shadow one the user types every day, a
+pager), other files read as config, and what makes a plain address a command (``url.*.insteadOf``
+rewriting to ``ext::``, ``protocol.ext.allow``)."""
+
+_TRANSPORT_ADDRESS = re.compile(r"[A-Za-z0-9+.-]+::")
+"""``<transport>::<address>``: git runs ``git-remote-<transport>``, and with ``ext`` the address itself."""
 
 _COMMAND_SUFFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("filter.", (".clean", ".smudge", ".process")),
@@ -54,6 +64,10 @@ _COMMAND_SUFFIXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("difftool.", (".cmd",)),
     ("mergetool.", (".cmd",)),
     ("man.", (".cmd",)),
+    ("browser.", (".cmd",)),
+    ("guitool.", (".cmd",)),
+    ("trailer.", (".command", ".cmd")),
+    ("tar.", (".command",)),
 )
 
 _LFS = {
@@ -66,11 +80,16 @@ _LFS = {
 
 def runs_command(key: str, value: str) -> bool:
     """Whether ``key = value`` (key lowercased, as git lists it) makes git run a command."""
-    if _LFS.get(key) == value.strip():
+    value = value.strip()
+    if _LFS.get(key) == value:
         return False
+    if key.startswith("remote.") and key.endswith((".url", ".pushurl")):
+        return bool(_TRANSPORT_ADDRESS.match(value))
+    if key.startswith("submodule.") and key.endswith(".update"):
+        return value.startswith("!")
     return (
         key in _COMMAND_KEYS
-        or key.startswith(("pager.", "include.", "includeif."))
+        or key.startswith(_COMMAND_SECTIONS)
         or any(key.startswith(section) and key.endswith(suffixes) for section, suffixes in _COMMAND_SUFFIXES)
     )
 
@@ -152,29 +171,44 @@ def neutralize(git_dir: Path) -> list[str]:
     return done
 
 
-def protected_git_dirs(protection: Iterable[tuple[Path, Path, bool]]) -> set[Path]:
+def _identity(path: Path) -> tuple[int, int] | None:
+    """What a folder is, whatever its path: the same after a rename, another for one put in its place."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def protected_git_dirs(protection: Iterable[tuple[Path, Path, bool]]) -> set[tuple[int, int]]:
     """The git folders the sandbox protected at launch, from `collect_git_protection_binds`.
 
     The repositories whose hooks and config were read-only, and the worktree folders of theirs
-    bound read-only: what they hold is the user's own, never changed here.
+    bound read-only: what they hold is the user's own, never changed here. Known by what they
+    are, not by their path: a repository inside a folder of the run can be moved aside with its
+    folder, and another one, with hooks, left at its path.
     """
-    found: set[Path] = set()
+    found: set[tuple[int, int]] = set()
     for src, _dst, ro in protection:
         if not ro:
             continue
         if src.name in ("hooks", "config", "config.worktree", "commondir", "gitdir"):
-            found.add(src.parent.resolve())
+            folder = src.parent
         elif src.is_dir():
-            found.add(src.resolve())
+            folder = src
+        else:
+            continue
+        if (identity := _identity(folder.resolve())) is not None:
+            found.add(identity)
     return found
 
 
-def aftercare(roots: Iterable[Path], protected: set[Path], walk) -> dict[Path, list[str]]:
+def aftercare(roots: Iterable[Path], protected: set[tuple[int, int]], walk) -> dict[Path, list[str]]:
     """Turn off what would run in the repositories of ``roots`` that were not protected at launch.
 
     :param roots: The folders the agent could write (the read-write binds' sources).
     :param protected: The git folders protected at launch, see :func:`protected_git_dirs`.
-    :param walk: Lists the ``.git`` entries of a folder (`base.walk_git_entries`).
+    :param walk: Lists the git folders and ``.git`` files of a folder (`base.walk_git_entries`).
     :return: For each git folder changed, what was turned off.
     """
     if shutil.which("git") is None:
@@ -184,21 +218,20 @@ def aftercare(roots: Iterable[Path], protected: set[Path], walk) -> dict[Path, l
     for root in writable:
         if not root.is_dir():
             continue
-        for entry in walk(root):
-            for git_dir in _git_dirs_of(entry):
-                resolved = git_dir.resolve()
-                if (
-                    resolved in protected
-                    or resolved in changed
-                    or not resolved.is_dir()
-                    or not any(resolved.is_relative_to(w) for w in writable)
-                ):
-                    continue
-                try:
-                    if done := neutralize(resolved):
-                        changed[resolved] = done
-                except OSError as e:
-                    logger.warning(f"Could not check the git settings of {resolved}: {e}")
+        for git_dir in [git_dir for entry in walk(root) for git_dir in _git_dirs_of(entry)]:
+            resolved = git_dir.resolve()
+            if (
+                resolved in changed
+                or not resolved.is_dir()
+                or _identity(resolved) in protected
+                or not any(resolved.is_relative_to(w) for w in writable)
+            ):
+                continue
+            try:
+                if done := neutralize(resolved):
+                    changed[resolved] = done
+            except OSError as e:
+                logger.warning(f"Could not check the git settings of {resolved}: {e}")
     return changed
 
 

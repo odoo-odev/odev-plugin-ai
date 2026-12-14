@@ -224,10 +224,17 @@ def _collect_git_dir_binds(
 def walk_git_entries(root: Path) -> list[Path]:
     """Return the ``.git`` directories and files under ``root``, a folder's own before its subfolders'.
 
-    Symlinks are left out, and neither ``.git`` nor ``_GIT_SCAN_SKIP_DIRS`` is descended into.
+    With them, the folders git takes for a repository without a ``.git`` (a bare one: ``HEAD``,
+    ``objects``, ``refs``): started inside one, it reads its config and runs its hooks all the same.
+    Symlinks are left out, and neither a repository's git folder nor ``_GIT_SCAN_SKIP_DIRS`` is
+    descended into.
     """
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if "HEAD" in filenames and "objects" in dirnames and "refs" in dirnames:
+            found.append(Path(dirpath))
+            dirnames[:] = []
+            continue
         git_path = Path(dirpath) / ".git"
         if (".git" in dirnames or ".git" in filenames) and not git_path.is_symlink():
             found.append(git_path)
