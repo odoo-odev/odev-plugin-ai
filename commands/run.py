@@ -1,3 +1,5 @@
+import contextlib
+import os
 import sys
 from pathlib import Path
 
@@ -10,6 +12,32 @@ from odev.plugins.odev_plugin_ai.common.mixins import AICommandMixin
 
 
 logger = logging.getLogger(__name__)
+
+_SHOWN_CHANGES = 30
+"""How many changed files are listed before asking to run them on the host."""
+
+_SNAPSHOT_SKIP = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"})
+
+
+def snapshot(folders: list[Path]) -> dict[Path, tuple[int, int]]:
+    """Return the size and modification time of every file under ``folders``, links not followed."""
+    files: dict[Path, tuple[int, int]] = {}
+    for folder in folders:
+        for dirpath, dirnames, filenames in os.walk(folder):
+            dirnames[:] = [d for d in dirnames if d not in _SNAPSHOT_SKIP]
+            for name in filenames:
+                path = Path(dirpath) / name
+                with contextlib.suppress(OSError):
+                    info = path.lstat()
+                    files[path] = (info.st_size, info.st_mtime_ns)
+    return files
+
+
+def changed_files(before: dict[Path, tuple[int, int]], after: dict[Path, tuple[int, int]]) -> list[tuple[Path, str]]:
+    """Return the files added (+), changed (~) or removed (-) between two snapshots, by path."""
+    changes = [(p, "+" if p not in before else "~") for p in after if before.get(p) != after[p]]
+    changes += [(p, "-") for p in before if p not in after]
+    return sorted(changes)
 
 
 class RunCommand(BaseRunCommand, AICommandMixin):
@@ -40,7 +68,7 @@ class RunCommand(BaseRunCommand, AICommandMixin):
         """Inject --stop-after-init into odoo_args if not already present."""
         odoo_args = list(self.args.odoo_args or [])
         if "--stop-after-init" not in odoo_args and "--st" not in odoo_args:
-            self.args.odoo_args = odoo_args + ["--stop-after-init"]
+            self.args.odoo_args = [*odoo_args, "--stop-after-init"]
 
     def _has_installation_errors(self) -> bool:
         """Return True if the buffer contains module installation errors despite a zero exit code."""
@@ -62,10 +90,15 @@ class RunCommand(BaseRunCommand, AICommandMixin):
         is_neutralized = self._database_is_neutralized(self._database)
 
         if not has_demo or is_neutralized:
-            self._ensure_database_safety(self.database_name)
+            # A "no" stops the agent: what it would change then runs against this very database.
+            if not self._ensure_database_safety(self.database_name) and not self.args.yolo:
+                logger.info("No AI agent on this database: running Odoo as usual.")
+                super().run()
+                return None
             self._run_ai_without_demo()
         else:
             self._run_ai_with_demo()
+        return None
 
     def _run_ai_with_demo(self):
         """Demo data present: LLM can install and fix directly."""
@@ -153,7 +186,22 @@ class RunCommand(BaseRunCommand, AICommandMixin):
                 "4. Provide a summary of your changes."
             )
 
+            folders = [Path(d) for d in self._get_sandbox_dirs(None, self.args.version)]
+            folders += [Path(d) for d in self.args.dirs]
+            before = snapshot(folders)
             self.run_ai_agent(prompt, database=None, ephemeral_pg=False)
 
-            if not self.console.confirm("Do you want to try the installation again?"):
+            # The next attempt runs the agent's code on this computer, against the customer's
+            # database, outside the sandbox: never without showing what changed and asking.
+            changes = changed_files(before, snapshot(folders))
+            if not changes:
+                logger.info("The agent changed no file: not running Odoo again.")
+                break
+            shown = "\n".join(f"  {kind} {path}" for path, kind in changes[:_SHOWN_CHANGES])
+            more = f"\n  … and {len(changes) - _SHOWN_CHANGES} more" if len(changes) > _SHOWN_CHANGES else ""
+            logger.warning(
+                f"The agent changed {len(changes)} file(s). Running Odoo again runs this code on your computer, "
+                f"against the database {self.database_name!r}, outside the sandbox:\n{shown}{more}"
+            )
+            if not self.console.confirm("Review them first. Run Odoo again with these changes?", default=False):
                 break

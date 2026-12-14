@@ -86,7 +86,7 @@ create user namespaces of its own.
 | Command | Description |
 | --- | --- |
 | `odev ai [<database>] <prompt...>` | Launch an interactive AI CLI agent on an optional local database. Everything after the (optional) database name is taken as the prompt, so `odev ai "fix the failing test in sale"` works as written. |
-| `odev run --ai [<database>]` | Run Odoo and, if the startup/installation fails, hand the logs to the agent to diagnose and fix. |
+| `odev run --ai [<database>]` | Run Odoo and, if the startup/installation fails, hand the logs to the agent to diagnose and fix. On a database with customer data, the agent never sees it, and answering no to the customer-data question runs Odoo without it; before Odoo runs again on your computer with the agent's changes, the files it changed are listed and you are asked (no by default). |
 | `odev test --ai [<database>]` | Run Odoo tests and let the agent fix the failures, following the rules in the `test_skill`. |
 | `odev ai-scan [<paths>...] [--format text\|json]` | Scan folders and files for secrets with gitleaks; see [Secret scan](#secret-scan). |
 | `odev pre-commit --ai [--run]` | Run `pre-commit` checks and let the agent fix the reported issues, then commit the fixes. `--run` runs the checks without the agent. |
