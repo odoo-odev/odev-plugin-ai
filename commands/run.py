@@ -16,28 +16,51 @@ logger = logging.getLogger(__name__)
 _SHOWN_CHANGES = 30
 """How many changed files are listed before asking to run them on the host."""
 
-_SNAPSHOT_SKIP = frozenset({".git", "node_modules", "__pycache__", ".venv", "venv"})
+Snapshot = dict[Path, tuple[int, int, int, int]]
+"""What each file was: its size, when it was written, when it last changed in any way, and its inode."""
 
 
-def snapshot(folders: list[Path]) -> dict[Path, tuple[int, int]]:
-    """Return the size and modification time of every file under ``folders``, links not followed."""
-    files: dict[Path, tuple[int, int]] = {}
+def snapshot(folders: list[Path]) -> Snapshot:
+    """Return what every file under ``folders`` is, links not followed.
+
+    Its change time and inode with its size and date: a program can set a file's date back,
+    not these. Every folder but ``.git`` is read, virtualenvs and caches too: what they hold
+    runs like the rest.
+    """
+    files: Snapshot = {}
     for folder in folders:
         for dirpath, dirnames, filenames in os.walk(folder):
-            dirnames[:] = [d for d in dirnames if d not in _SNAPSHOT_SKIP]
+            dirnames[:] = [d for d in dirnames if d != ".git"]
             for name in filenames:
                 path = Path(dirpath) / name
                 with contextlib.suppress(OSError):
                     info = path.lstat()
-                    files[path] = (info.st_size, info.st_mtime_ns)
+                    files[path] = (info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
     return files
 
 
-def changed_files(before: dict[Path, tuple[int, int]], after: dict[Path, tuple[int, int]]) -> list[tuple[Path, str]]:
+def changed_files(before: Snapshot, after: Snapshot) -> list[tuple[Path, str]]:
     """Return the files added (+), changed (~) or removed (-) between two snapshots, by path."""
     changes = [(p, "+" if p not in before else "~") for p in after if before.get(p) != after[p]]
     changes += [(p, "-") for p in before if p not in after]
     return sorted(changes)
+
+
+def drop_compiled(changes: list[tuple[Path, str]]) -> tuple[list[tuple[Path, str]], int]:
+    """Delete the compiled Python files among ``changes``; return the other changes, and how many were deleted.
+
+    Python runs a ``__pycache__/*.pyc`` in place of its source when it looks up to date, and
+    nobody reviews one: Odoo compiles them again from the sources that were reviewed.
+    """
+    kept, dropped = [], 0
+    for path, kind in changes:
+        if kind != "-" and path.suffix == ".pyc" and path.parent.name == "__pycache__":
+            with contextlib.suppress(OSError):
+                path.unlink()
+            dropped += 1
+        else:
+            kept.append((path, kind))
+    return kept, dropped
 
 
 class RunCommand(BaseRunCommand, AICommandMixin):
@@ -193,7 +216,9 @@ class RunCommand(BaseRunCommand, AICommandMixin):
 
             # The next attempt runs the agent's code on this computer, against the customer's
             # database, outside the sandbox: never without showing what changed and asking.
-            changes = changed_files(before, snapshot(folders))
+            changes, compiled = drop_compiled(changed_files(before, snapshot(folders)))
+            if compiled:
+                logger.info(f"Removed {compiled} compiled Python file(s) the agent left: Odoo compiles them again.")
             if not changes:
                 logger.info("The agent changed no file: not running Odoo again.")
                 break
