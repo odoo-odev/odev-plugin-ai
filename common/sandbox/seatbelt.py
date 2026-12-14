@@ -46,6 +46,11 @@ logger = logging.getLogger(__name__)
 
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
+MACOS_NOT_CONFINED = (
+    "The AI sandbox does not protect your files on macOS yet: the agent could read all of them "
+    "and reach any website. It is turned off until that is fixed. Use a Linux computer meanwhile."
+)
+
 SIGABRT_EXIT_CODE = 134
 """Exit code of an agent killed by SIGABRT.
 
@@ -177,6 +182,13 @@ class SeatbeltSandbox(Sandbox):
 
     @classmethod
     def check_support(cls) -> tuple[bool, str]:
+        # The profile still allows by default: the agent would read every file of the user and
+        # reach any host. No run until it denies by default and has been checked on a Mac.
+        return False, MACOS_NOT_CONFINED
+
+    @classmethod
+    def check_seatbelt(cls) -> tuple[bool, str]:
+        """Whether sandbox-exec works on this Mac, for the profile that will replace this one."""
         return _check_seatbelt_support()
 
     def _platform_note(self) -> str:
