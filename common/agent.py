@@ -385,6 +385,10 @@ class AgentCLI(OdevFrameworkMixin):
         chosen = getattr(self, "net_filter", None)
         mode = chosen or self.config.ai.net_filter
         if mode not in ("on", "audit"):
+            logger.warning(
+                "The network filter is off: the agent reaches any site, and the services of your machine and of "
+                "your network (databases, routers, printers). Turn it back on with `odev config ai.net_filter on`."
+            )
             return None
         if not sys.platform.startswith("linux"):
             # On by default: only a filter the user asked for is worth a warning where it cannot run.

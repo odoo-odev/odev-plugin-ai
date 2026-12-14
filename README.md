@@ -253,8 +253,9 @@ the agent, like the one handed to `gh`.
 By default (`ai.net_filter` is `on`, Linux only), the sandbox has no network of its own: everything goes through a
 proxy running on your machine. Only the hosts of `ai.net_allow` (and `ai.net_allow_<profile>`) pass; any other host is
 asked about through Odesk, a tmux popup, a desktop notification or `odev ai-net`, and refused when nobody answers.
-`audit` lets everything through and lists the extra hosts at the end of the session; `odev config ai.net_filter off`
-gives the sandbox the network back, unfiltered.
+`audit` lets everything through but your machine and its networks, and lists the extra hosts at the end of the session;
+`odev config ai.net_filter off` gives the sandbox the network back, unfiltered: the agent then reaches any site and
+the services of your machine and network (databases, routers, printers), and every session starts with a warning saying so.
 
 The default hosts (agents, GitHub, package registries) are listed in `net_allow_defaults.txt`. odev writes them to
 `ai.net_allow` on its first run, so hosts added to that file later do not reach an existing config on their own: Odesk
