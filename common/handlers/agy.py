@@ -82,7 +82,8 @@ class AgyHandler(BaseAgentHandler):
         agy_creds = home / ".antigravity" / "oauth_creds.json"
         gemini_creds = home / ".gemini" / "oauth_creds.json"
 
-        if not agy_creds.exists() and gemini_creds.exists():
+        # Not through a link: the copy would hand the agent whatever file the link names.
+        if not agy_creds.exists() and gemini_creds.is_file() and not gemini_creds.is_symlink():
             try:
                 (home / ".antigravity").mkdir(parents=True, exist_ok=True)
                 shutil.copy2(gemini_creds, agy_creds)

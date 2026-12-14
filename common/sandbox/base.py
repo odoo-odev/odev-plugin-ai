@@ -611,12 +611,21 @@ class Sandbox(OdevFrameworkMixin, ABC):
         if not strays:
             return None
 
-        target = self.odev.home_path / "playground" / f"recovered-{datetime.now():%Y%m%d-%H%M%S}"
+        # A new folder of its own, never one of a name known in advance: the playground can be the
+        # working folder of a session, where an agent could have left a link of that name.
+        playground = self.odev.home_path / "playground"
+        playground.mkdir(parents=True, exist_ok=True)
+        target = Path(tempfile.mkdtemp(prefix=f"recovered-{datetime.now():%Y%m%d-%H%M%S}-", dir=playground))
+        target.chmod(0o755)
         moved: list[Path] = []
         for rel in strays:
+            source = home / rel
+            # Neither the file nor a folder on its way may be a link: the move would follow it.
+            if any(p.is_symlink() for p in (source, *source.parents) if p.is_relative_to(home) and p != home):
+                continue
             try:
                 (target / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(home / rel, target / rel)
+                shutil.move(source, target / rel)
                 moved.append(rel)
             except OSError as e:
                 logger.warning(f"Could not recover {rel} from the temporary home of the agent: {e}")

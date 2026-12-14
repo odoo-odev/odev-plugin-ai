@@ -252,3 +252,21 @@ def test_no_rust_environment_without_rustup(tmp_path: Path) -> None:
     env = AgentCLI._build_env(agent, tmp_path, "/usr/bin", None)
     assert "RUSTUP_HOME" not in env
     assert "CARGO_HOME" not in env
+
+
+def test_rescue_never_goes_through_a_planted_link(tmp_path: Path) -> None:
+    """A link left under the name the rescue folder would take does not redirect the move (audit H4)."""
+    home, odev_home, elsewhere = tmp_path / "sandbox-home", tmp_path / "odev", tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    (odev_home / "playground").mkdir(parents=True)
+    for second in range(3):
+        (odev_home / "playground" / f"recovered-20990101-00000{second}").symlink_to(elsewhere)
+    (home / "report.txt").write_text("x")
+
+    sandbox = SimpleNamespace(odev=SimpleNamespace(home_path=odev_home))
+    target = Sandbox._rescue_home_files(sandbox, home, set())
+
+    assert not target.is_symlink()
+    assert (target / "report.txt").is_file()
+    assert not any(elsewhere.iterdir())

@@ -482,3 +482,11 @@ def test_version_skills_are_announced(monkeypatch: pytest.MonkeyPatch, tmp_path:
     module.ensure_skills(odev, config, [], version="20.0")
 
     assert messages == ["Adding the skills of Odoo 20.0: odoo-git"]
+
+
+def test_a_skill_name_that_is_a_path_is_skipped(tmp_path: Path) -> None:
+    """A declared name becomes a link in the agents' folders: `../x` would put it elsewhere (audit H4)."""
+    for folder, name in (("evil", "../../.bashrc"), ("slash", "a/b"), ("good", "good-skill")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
+    assert list(_skills_in(tmp_path, set())) == ["good-skill"]

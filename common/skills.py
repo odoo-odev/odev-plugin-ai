@@ -73,16 +73,27 @@ def _newest_mtime(directory: Path) -> float:
     return max((p.stat().st_mtime for p in directory.rglob("*")), default=0.0)
 
 
-def _skill_name(path: Path) -> str:
+_SKILL_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}")
+"""What a skill may be called: its name becomes a link in the agents' folders, on the host."""
+
+
+def _skill_name(path: Path) -> str | None:
     """Return the name a skill declares in its `SKILL.md`, defaulting to its directory name.
 
     Agents identify a skill by that name, and it does not always match the directory name.
+    None for a name that is not a plain one (``../x``, ``a/b``): it would put the link
+    elsewhere than in the skills folder.
     """
+    name = path.name
     for line in (path / "SKILL.md").read_text(errors="replace").splitlines()[:20]:
         if line.startswith("name:"):
-            return line.removeprefix("name:").strip().strip("\"'") or path.name
+            name = line.removeprefix("name:").strip().strip("\"'") or path.name
+            break
 
-    return path.name
+    if _SKILL_NAME.fullmatch(name):
+        return name
+    logger.warning(f"Skipping the skill in {path}: {name!r} is not a name a skill may have.")
+    return None
 
 
 def _unlink(path: Path) -> bool:
@@ -105,12 +116,12 @@ def _skills_in(skills_root: Path, disabled: set[str]) -> dict[str, Path]:
         return skills
 
     for path in sorted(skills_root.iterdir()):
-        if not (path / "SKILL.md").exists() or path.name in disabled:
+        if not (path / "SKILL.md").is_file() or path.is_symlink() or path.name in disabled:
             continue
 
         name = _skill_name(path)
 
-        if name not in disabled:
+        if name is not None and name not in disabled:
             skills[name] = path
 
     return skills
