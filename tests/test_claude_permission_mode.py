@@ -8,11 +8,13 @@ import pytest
 from odev.plugins.odev_plugin_ai.common.handlers.claude import ClaudeHandler
 
 
-def command(home: Path, settings: object | None = None, *, yolo: bool = False) -> list[str]:
+def command(home: Path, settings: object | None = None, *, yolo: bool = False, headless: bool = False) -> list[str]:
     if settings is not None:
         (home / ".claude").mkdir(parents=True, exist_ok=True)
         (home / ".claude" / "settings.json").write_text(json.dumps(settings))
-    return ClaudeHandler("claude", home, None).get_command(None, None, [], None, headless=False, yolo=yolo)
+    return ClaudeHandler("claude", home, None).get_command(
+        None, None, [], None, headless=headless, yolo=yolo or headless
+    )
 
 
 def mode_in(cmd: list[str]) -> str | None:
@@ -39,7 +41,14 @@ def test_unreadable_settings_keep_accept_edits(tmp_path: Path) -> None:
     assert mode_in(command(tmp_path)) == "acceptEdits"
 
 
-def test_yolo_skips_the_permission_mode(tmp_path: Path) -> None:
-    cmd = command(tmp_path, yolo=True)
+@pytest.mark.parametrize("settings", [None, {"permissions": {"defaultMode": "plan"}}])
+def test_yolo_starts_in_auto_mode(tmp_path: Path, settings: object | None) -> None:
+    cmd = command(tmp_path, settings, yolo=True)
+    assert mode_in(cmd) == "auto"
+    assert "--dangerously-skip-permissions" not in cmd
+
+
+def test_headless_skips_every_permission(tmp_path: Path) -> None:
+    cmd = command(tmp_path, headless=True)
     assert "--dangerously-skip-permissions" in cmd
     assert mode_in(cmd) is None

@@ -106,8 +106,11 @@ class AgyHandler(BaseAgentHandler):
                 cmd.append("--continue")
             else:
                 cmd.extend(["--conversation", resume])
-        if yolo:
+        if headless:
             cmd.append("--dangerously-skip-permissions")
+        elif yolo:
+            # Auto mode rather than skipping every check: agy still stops the risky actions.
+            cmd.extend(["--mode", "auto"])
         if model and model != "auto":
             cmd.extend(["--model", model])
         for path in self._guest_paths(all_candidate_paths):
