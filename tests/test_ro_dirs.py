@@ -10,7 +10,7 @@ from odev.plugins.odev_plugin_ai.common.mixins import AICommandMixin
 
 def test_ro_dirs_are_scanned_and_mounted_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
     command = AICommandMixin.__new__(AICommandMixin)
-    command.args = SimpleNamespace(version=None, dirs=["/work/extra"], ro_dirs=["/kit"], keep_db=None)
+    command.args = SimpleNamespace(version=None, dirs=["/work/extra"], ro_dirs=["/kit"])
     command._get_sandbox_dirs = lambda database, version: ["/work"]
     command._version_from_cwd = lambda: None
     command._skills_version = lambda database, version: None

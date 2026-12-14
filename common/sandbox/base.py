@@ -15,7 +15,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
 from datetime import datetime
@@ -410,8 +410,6 @@ class ExecutionSpec:
     odoo_filestore: Path | None = None
     primary_dirs: list[Path] | None = None
     mcp_servers: dict | None = None
-    keep_db: Callable[[], None] | None = None
-    """Saves the session's database to the host; run while the ephemeral cluster is still up."""
     net: "NetSession | None" = None
     """The proxy the sandbox reaches the internet through; None keeps the host's network."""
 
@@ -873,16 +871,7 @@ class Sandbox(OdevFrameworkMixin, ABC):
                 shutil.rmtree(path_to_clean)
 
     def _end_pg(self, spec: ExecutionSpec) -> None:
-        """Keep the session's database when asked to, then stop the ephemeral cluster.
-
-        Reached only when the run ends through odev (the agent exited, failed or was
-        interrupted): a session killed outright leaves nothing to keep.
-        """
-        if spec.keep_db is not None and spec.pg_process is not None:
-            try:
-                spec.keep_db()
-            except Exception as e:  # noqa: BLE001 - the cluster must still be stopped, whatever the dump died of
-                logger.warning(f"Could not keep the database of the session: {e}")
+        """Stop the ephemeral cluster: the session's database goes with it."""
         self._terminate_pg(spec.pg_process)
 
     @staticmethod
