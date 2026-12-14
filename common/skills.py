@@ -12,6 +12,7 @@ version to the next, and are picked up from whichever worktree the run selected.
 Links left behind by a previous npm installation are removed so skills keep being updated here.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -349,7 +350,44 @@ def extra_skill_repositories(config) -> list[str]:
     return repos
 
 
+_SAFE_GIT = {
+    "core.hooksPath": "/dev/null",
+    "core.fsmonitor": "false",
+    "protocol.ext.allow": "never",
+}
+"""What git on the host is told when it runs in a clone a sandbox reads: run no command of the
+clone's (hooks, fsmonitor) and no `ext::` remote, whatever its config says. As `git -c`, through
+the environment: odev's GitConnector takes no options."""
+
+
+@contextlib.contextmanager
+def _safe_git_env():
+    """Run the block with :data:`_SAFE_GIT` in force for every git it starts, then restore the environment."""
+    names = (
+        "GIT_CONFIG_COUNT",
+        *(f"GIT_CONFIG_{kind}_{i}" for i in range(len(_SAFE_GIT)) for kind in ("KEY", "VALUE")),
+    )
+    saved = {name: os.environ.get(name) for name in names}
+    os.environ["GIT_CONFIG_COUNT"] = str(len(_SAFE_GIT))
+    for i, (key, value) in enumerate(_SAFE_GIT.items()):
+        os.environ[f"GIT_CONFIG_KEY_{i}"], os.environ[f"GIT_CONFIG_VALUE_{i}"] = key, value
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def _refresh_repository(odev, repo: str, pull: bool, branch: str | None = None, refresh: bool = True):
+    """Clone or update a skills repository with git's command-running settings off (see `_SAFE_GIT`)."""
+    with _safe_git_env():
+        return _update_clone(odev, repo, pull, branch, refresh)
+
+
+def _update_clone(odev, repo: str, pull: bool, branch: str | None = None, refresh: bool = True):
     """Clone a skills repository, or pull it when `pull` is set and the clone already exists.
 
     Whether a pull is due is decided once by the caller and shared across repositories, so every
