@@ -1,5 +1,6 @@
 """The sandbox's seccomp filter refuses typing into a terminal, and nothing else (audit H10)."""
 
+import struct
 import subprocess
 import sys
 import textwrap
@@ -51,3 +52,44 @@ def test_the_filter_refuses_terminal_injection_only() -> None:
     assert "TIOCSTI 1\n" in out  # EPERM, from the filter whatever the kernel's own setting
     assert "TIOCLINUX 1\n" in out
     assert "open True" in out
+
+
+def _run(program: bytes, arch: int, nr: int, request: int) -> int:
+    """What the filter answers to one call: a small reading of its instructions, jumps forward only."""
+    data = struct.pack("<iIQ6Q", nr, arch, 0, 0, request, 0, 0, 0, 0)
+    steps = [struct.unpack("<HBBI", program[i : i + 8]) for i in range(0, len(program), 8)]
+    i = accumulator = 0
+    while True:
+        code, jt, jf, k = steps[i]
+        i += 1
+        if code == 0x20:  # noqa: PLR2004 - load
+            accumulator = struct.unpack_from("<I", data, k)[0]
+        elif code == 0x15:  # noqa: PLR2004 - equal
+            i += jt if accumulator == k else jf
+        elif code == 0x35:  # noqa: PLR2004 - greater or equal
+            i += jt if accumulator >= k else jf
+        else:
+            return k
+
+
+X86_64, AARCH64, I386, ARM = 0xC000003E, 0xC00000B7, 0x40000003, 0x40000028
+ALLOW, EPERM = 0x7FFF0000, 0x00050001
+
+
+@pytest.mark.parametrize(
+    ("arch", "ioctl"),
+    [(X86_64, 16), (AARCH64, 29), (I386, 54), (ARM, 54)],
+)
+def test_every_set_of_system_calls_is_filtered(arch: int, ioctl: int) -> None:
+    """A 64-bit program making a 32-bit call (`int 0x80`) gets the same answer."""
+    program = seccomp.tty_injection_filter()
+    assert _run(program, arch, ioctl, seccomp.TIOCSTI) == EPERM
+    assert _run(program, arch, ioctl, seccomp.TIOCLINUX) == EPERM
+    assert _run(program, arch, ioctl, 0x5413) == ALLOW  # TIOCGWINSZ
+    assert _run(program, arch, ioctl + 1, seccomp.TIOCSTI) == ALLOW  # another call, same number as argument
+
+
+def test_calls_the_filter_cannot_read_are_refused() -> None:
+    program = seccomp.tty_injection_filter()
+    assert _run(program, X86_64, 0x40000000 | 514, seccomp.TIOCSTI) == EPERM  # x32's ioctl
+    assert _run(program, 0xC00000F3, 29, 0) == EPERM  # another machine's calls (riscv64)
