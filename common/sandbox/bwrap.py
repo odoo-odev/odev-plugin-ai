@@ -26,7 +26,9 @@ from .base import (
     pre_commit_cache,
     seed_pre_commit_home,
     shielded_pre_commit_cache,
+    walk_git_entries,
 )
+from .git_aftercare import aftercare, protected_git_dirs, report
 
 
 logger = logging.getLogger(__name__)
@@ -412,8 +414,10 @@ class BwrapSandbox(Sandbox):
 
         # Layer .git protection on top of all writable workspace binds so hooks and
         # repository configs cannot be altered to execute code outside the sandbox.
-        for src, dst, ro in collect_git_protection_binds(spec.final_binds):
+        protection = collect_git_protection_binds(spec.final_binds)
+        for src, dst, ro in protection:
             cmd.extend(["--ro-bind-try" if ro else "--bind-try", str(src), str(dst)])
+        self._git_protected = protected_git_dirs(protection)
 
         # Mask Odesk's own config/storage if any writable bind would expose it.
         for masked_dst in collect_protected_config_masks(spec.final_binds, host_home):
@@ -581,6 +585,11 @@ class BwrapSandbox(Sandbox):
             returncode = 1
         finally:
             self._end_pg(spec)
+            try:
+                writable = [src for src, _dst, ro, _primary in spec.final_binds if not ro]
+                report(aftercare(writable, getattr(self, "_git_protected", set()), walk_git_entries))
+            except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
+                logger.warning(f"Could not check the git repositories the agent made: {e}")
             try:
                 self._write_back_logins(spec.playground, host_home)
             except Exception as e:  # noqa: BLE001 - the cleanup below still has to run

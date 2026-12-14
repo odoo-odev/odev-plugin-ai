@@ -220,7 +220,7 @@ def _collect_git_dir_binds(
     return result
 
 
-def _walk_git_entries(root: Path) -> list[Path]:
+def walk_git_entries(root: Path) -> list[Path]:
     """Return the ``.git`` directories and files under ``root``, a folder's own before its subfolders'.
 
     Symlinks are left out, and neither ``.git`` nor ``_GIT_SCAN_SKIP_DIRS`` is descended into.
@@ -267,7 +267,7 @@ def prefetch_git_entries(roots: Iterable[str | Path]) -> None:
         for path, future in pending:
             if future.set_running_or_notify_cancel():
                 try:
-                    future.set_result(_walk_git_entries(path))
+                    future.set_result(walk_git_entries(path))
                 except Exception as error:  # noqa: BLE001 - handed to the caller, who walks again
                     future.set_exception(error)
 
@@ -295,7 +295,7 @@ def _git_entries(root: Path) -> list[Path]:
             return future.result()
         except (Exception, CancelledError) as error:  # noqa: BLE001 - walked again below
             logger.debug(f"The search for repositories under {root} started ahead of time failed: {error}")
-    return _walk_git_entries(root)
+    return walk_git_entries(root)
 
 
 def shared_infrastructure(odev) -> list[Path]:
