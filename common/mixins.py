@@ -473,12 +473,48 @@ class AICommandMixin:
             try:
                 if not worktree_path.exists():
                     self.odev.run_command("worktree", "-C", version, "-V", version)
-                if self.odev.config.repositories.is_pull_needed(version):
-                    self.odev.run_command("pull", "-V", version)
             except Exception as e:  # noqa: BLE001 - a broken version must not abort the other ones
                 logger.warning(f"Could not prepare Odoo {version} environment: {e}")
+            self._pull_odoo_worktree(version)
             available[version] = worktree_path.exists()
         return available
+
+    def _pull_odoo_worktree(self, name: str | None) -> None:
+        """Pull the Odoo worktree ``name`` when `repositories.interval` says it is due.
+
+        The same schedule `odev run` keeps for the worktree a database runs on, so a
+        launch of `odev ai` brings the Odoo source the agent reads and runs up to date
+        just as often - and no more, the date being shared with `odev run` and `odev pull`.
+        A worktree that does not exist is left alone: creating one is a clone the run
+        did not ask for. Best-effort: offline or failing, the run goes on the source it has.
+        """
+        if not name or not (self.odev.worktrees_path / name).exists():
+            return
+
+        try:
+            if self.odev.config.repositories.is_pull_needed(name):
+                self.odev.run_command("pull", "-V", name)
+        except Exception as e:  # noqa: BLE001 - a failed pull must not stop the run
+            logger.warning(f"Could not pull the Odoo worktree {name!r}: {e}")
+
+    def _odoo_worktree_of_run(self, database: str | None) -> str | None:
+        """Return the name of the Odoo worktree the run works against, if one can be told.
+
+        That of the database when one is given - the worktree it runs on, which may not
+        be named after its version - and otherwise the version of the checkout the run
+        stands in, whose worktree is the one the sandbox venv is picked for.
+        """
+        if database:
+            try:
+                db = LocalDatabase(database)
+                if db.exists and db.process:
+                    return db.process.worktree
+            except Exception as e:  # noqa: BLE001 - a database we cannot read has no worktree to pull
+                logger.debug(f"Could not tell the worktree of database {database!r}: {e}")
+            return None
+
+        cwd_version = self._version_from_cwd()
+        return str(cwd_version) if cwd_version else None
 
     def _get_sandbox_dirs(
         self, database_name: str | None = None, version: str | None = None, cwd: Path | None = None
@@ -691,6 +727,11 @@ class AICommandMixin:
         # The search for the repositories to protect takes seconds: it runs while the secret
         # scan, the questions below and PostgreSQL take their own time.
         prefetch_git_entries([*sandbox_dirs, *extra_dirs, *writable_infrastructure(self.odev)])
+
+        # A version named with -V had its worktree pulled while the sandbox dirs were resolved;
+        # otherwise the worktree of the database, or of the checkout, is pulled here when due.
+        if not explicit_version:
+            self._pull_odoo_worktree(self._odoo_worktree_of_run(database))
 
         # The venv is picked from the version the developer named, then from the checkout
         # they are standing in - but only when no database is given, whose own version is
