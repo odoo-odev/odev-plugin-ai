@@ -62,7 +62,8 @@ select your preferred LLM provider and enter the corresponding API key.
 ## Commands
 
 The plugin adds standalone commands and enhances three existing `odev` commands with an `--ai` flag. All of them
-launch a CLI AI agent sandboxed with `bwrap`, pre-loaded with the relevant [skills](#skills).
+launch a CLI AI agent sandboxed with `bwrap` on Linux, or on macOS with either Seatbelt or an Apple container (asked on
+first run, stored in `ai_macos.sandbox_backend`; `ODEV_AI_SANDBOX_BACKEND` overrides it for one run; an Apple container that was chosen but is unavailable is an error, never replaced by Seatbelt), pre-loaded with the relevant [skills](#skills).
 
 | Command | Description |
 | --- | --- |
@@ -83,7 +84,7 @@ These options are shared by every AI command above (and by the commands that oth
 | `--model <model>` | The specific model to use for the chosen agent. |
 | `-y`, `--yolo` | Automatically accept all AI commands (YOLO mode). |
 | `-H`, `--headless` | Run the agent non-interactively; nothing is asked on the terminal. |
-| `--keep-db[=<name>]` | When the session is closed normally, save the database the agent worked on as a local database (`<name>`, else `<database>-ai`, or the database itself when its name already ends with `-ai`). A database of that name is replaced, so running again on the same name keeps one up-to-date copy instead of piling up new ones; it is only dropped once the copy is complete, and an Odoo server still connected to it is disconnected. The filestore is not copied. Without it the session's database is thrown away. |
+| `--keep-db[=<name>]` | When the session is closed normally, save the database the agent worked on as a local database (`<name>`, else `<database>-ai`, or the database itself when its name already ends with `-ai`). A database of that name is replaced, so running again on the same name keeps one up-to-date copy instead of piling up new ones; it is only dropped once the copy is complete, and an Odoo server still connected to it is disconnected. The filestore is not copied. Without it the session's database is thrown away. In an Apple container, the copy is restored without your PostgreSQL rights, by a role named `odev_ai_keep`; the functions and triggers the agent wrote still run with them once you use the copy as a superuser, so only keep a database you trust. |
 | `--resume [<id>]` | Resume a previous session, by id or `latest`. Bare `--resume` resumes the latest session of the working directory. |
 | `-E`, `--edit` | Open the prompt in `$EDITOR` before sending it; save it empty to abort the run. |
 | `-d`, `--dirs <dirs>` | Comma-separated list of extra directories to mount read-write in the sandbox. |

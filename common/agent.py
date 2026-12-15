@@ -281,7 +281,7 @@ class AgentCLI(OdevFrameworkMixin):
             secrets = self._setup_github_token()
 
             # Set up ephemeral PG (or pass-through to host PG) before the agent runs
-            pg_sandbox = PostgresSandbox(headless=self.headless)
+            pg_sandbox = self.sandbox.create_postgres()
             pg_process = pg_sandbox.setup(
                 database=database,
                 proxy_dir=proxy_dir,

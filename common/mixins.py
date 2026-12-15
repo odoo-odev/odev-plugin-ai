@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 import os
 import re
 import shutil
+import sys
 from pathlib import Path
 
 from odev.common import args, progress
@@ -243,6 +244,18 @@ class AICommandMixin:
         plugin_setup.setup(self.odev)
         return True
 
+    def _ensure_cli_runs_in_sandbox(self, final_cli: str) -> None:
+        """Fail before anything is set up when the sandbox backend cannot run the chosen CLI."""
+        supported_clis = get_sandbox_class().supported_clis
+        if supported_clis is None or final_cli in supported_clis:
+            return
+        message = (
+            f"The Apple container sandbox cannot run '{final_cli}', only {', '.join(supported_clis)}. "
+            "Set ODEV_AI_SANDBOX_BACKEND=seatbelt to run it with Seatbelt."
+        )
+        console.print(f"\n[bold red]Error:[/] {message}\n")
+        raise self.error(message)
+
     def _ensure_cli_installed(self, final_cli: str) -> None:
         """Hard-fail with a helpful message if the chosen CLI isn't on PATH."""
         if which_agent(final_cli):
@@ -342,12 +355,17 @@ class AICommandMixin:
 
         Handles favorite CLI selection and CLI-specific model favorites.
         """
+        if self.args.headless and sys.platform == "darwin":
+            # Already here: choosing the macOS backend, or building the image of the container, asks questions too.
+            self.console.bypass_prompt = True
+
         self._ensure_sandbox_supported()
 
         if self.args.headless:
             self.console.bypass_prompt = True
 
         final_cli = self._resolve_cli()
+        self._ensure_cli_runs_in_sandbox(final_cli)
         self._ensure_cli_installed(final_cli)
         final_model = self._resolve_model(final_cli)
 

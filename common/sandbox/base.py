@@ -27,6 +27,8 @@ from odev.common.odoobin import odoo_repositories
 from odev.common.python import PythonEnv
 from odev.common.version import OdooVersion
 
+from odev.plugins.odev_plugin_ai.common.postgres import PostgresSandbox
+
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +114,13 @@ class Sandbox(OdevFrameworkMixin, ABC):
     #: rather than the user's own. The agent is told so, and what it leaves there is
     #: moved out with :meth:`_rescue_home_files` before the folder goes.
     home_is_temporary: bool = False
+
+    supported_clis: tuple[str, ...] | None = None
+    """The agent CLIs the backend can run, or None for any installed on the host."""
+
+    def create_postgres(self) -> PostgresSandbox:
+        """Return the ephemeral PostgreSQL of a run in this sandbox, not started yet."""
+        return PostgresSandbox(headless=self.headless)
 
     # --- temporary home --------------------------------------------------------
 
