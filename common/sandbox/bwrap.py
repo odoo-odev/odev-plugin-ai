@@ -501,7 +501,7 @@ class BwrapSandbox(Sandbox):
         if spec.pg_process is not None:
             self._add_postgres_socket_binds(cmd, spec.proxy_dir)
 
-        self._add_agent_install_binds(cmd, spec.agent_cmd[0], host_home)
+        self._add_agent_install_binds(cmd, spec.agent_program or spec.agent_cmd[0], host_home)
         self._apply_final_bindings(cmd, spec.agent_dirs, spec.agent_files, spec.final_binds, host_home, spec.playground)
         self._prepare_agent_config(
             spec.playground,
