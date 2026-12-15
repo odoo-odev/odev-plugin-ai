@@ -39,6 +39,9 @@ compared against names that were built by something else.
 DEFAULT_PERMISSION_MODE = "acceptEdits"
 """The mode of a session started without -y when the user's Claude settings name none."""
 
+YOLO_PERMISSION_MODE = "auto"
+"""The mode of a session started with -y but not -H: a classifier still checks each action."""
+
 
 class ClaudeHandler(BaseAgentHandler):
     system_prompt_flag = "--append-system-prompt"
@@ -210,8 +213,13 @@ class ClaudeHandler(BaseAgentHandler):
             # --resume, not --session-id: the latter *names a new* session, and handed
             # the id of one that already exists it refuses to start at all.
             cmd.extend(["--resume", resume])
-        if yolo:
+        if headless:
+            # Nobody is there to answer a prompt, nor to unblock what auto mode would refuse.
             cmd.append("--dangerously-skip-permissions")
+        elif yolo:
+            # Auto mode, not --dangerously-skip-permissions: a classifier still stops the
+            # destructive or out-of-scope actions, while everything else runs unasked.
+            cmd.extend(["--permission-mode", YOLO_PERMISSION_MODE])
         else:
             allowed_tools = ["Bash(rtk:*)", "Bash(odev:*)", "Bash(git:*)", "Bash(pre-commit:*)", "Read", "Edit"]
             # Tools of a server are named mcp__<server>__<tool>; the bare server name

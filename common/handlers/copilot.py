@@ -119,8 +119,12 @@ class CopilotHandler(BaseAgentHandler):
             cmd.extend(["-p" if headless else "-i", prompt])
         if resume:
             cmd.append(f"--resume={resume}")
-        if yolo:
+        if headless:
             cmd.append("--yolo")
+        elif yolo:
+            # Everything is allowed, but Copilot's safety judge reviews each request
+            # rather than approving it outright, as auto mode does for Claude.
+            cmd.extend(["--yolo", "--assisted-approval"])
         else:
             cmd.extend(
                 [
