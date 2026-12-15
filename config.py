@@ -222,6 +222,24 @@ class SkillsSection(Section):
         self.set("branch", value.strip())
 
     @property
+    def branches(self) -> dict[str, str]:
+        """Branch of each extra skills repository to install skills from, as ``organization/name:branch``.
+
+        A repository not listed here uses its default branch; the built-in one uses ``skills.branch``.
+
+            odev config skills.branches odoo-ps/bs-ai-skills:my-feature-branch,my-org/skills:beta
+        """
+        pairs = (item.split(":", 1) for item in self.get("branches", "").split(",") if ":" in item)
+        return {repo.strip(): branch.strip() for repo, branch in pairs if repo.strip() and branch.strip()}
+
+    @branches.setter
+    def branches(self, value: dict[str, str] | str):
+        if isinstance(value, str):
+            self.set("branches", value.strip())
+        else:
+            self.set("branches", ",".join(f"{repo}:{branch}" for repo, branch in value.items()))
+
+    @property
     def repositories(self) -> list[str]:
         """Extra GitHub skill repositories to install from, each as ``organization/name``.
 

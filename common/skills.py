@@ -427,7 +427,7 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None,
 
         for repo in extras:
             try:
-                extra = _refresh_repository(odev, repo, pull)
+                extra = _refresh_repository(odev, repo, pull, config.skills.branches.get(repo), refresh=refresh)
             except Exception as e:  # noqa: BLE001 - a broken extra repo must not sink the others
                 logger.warning(f"Could not install skills from {repo!r}: {e}")
                 continue

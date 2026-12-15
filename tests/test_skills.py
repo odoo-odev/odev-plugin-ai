@@ -482,3 +482,32 @@ def test_version_skills_are_announced(monkeypatch: pytest.MonkeyPatch, tmp_path:
     module.ensure_skills(odev, config, [], version="20.0")
 
     assert messages == ["Adding the skills of Odoo 20.0: odoo-git"]
+
+
+def test_extra_repository_gets_its_own_branch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """`skills.branches` picks the branch of an extra repository, as `skills.branch` does the built-in one."""
+    from odev.plugins.odev_plugin_ai.common import skills as module  # noqa: PLC0415
+
+    asked: dict[str, str | None] = {}
+
+    def refresh(odev, repo, pull, branch=None, refresh=True):
+        asked[repo] = branch
+        return SimpleNamespace(path=tmp_path / repo)
+
+    monkeypatch.setattr(module, "_refresh_repository", refresh)
+    monkeypatch.setattr(module, "install_skills", lambda *a, **k: None)
+    config = SimpleNamespace(
+        skills=SimpleNamespace(
+            is_refresh_needed=lambda: False,
+            disabled=[],
+            branch="wip",
+            branches={"my-org/skills": "beta"},
+            repositories=["my-org/skills", "my-org/other"],
+            installed_repositories=[],
+        )
+    )
+    odev = SimpleNamespace(config=SimpleNamespace(paths=SimpleNamespace(repositories=tmp_path)), home_path=tmp_path)
+
+    module.ensure_skills(odev, config, [])
+
+    assert asked == {module.SKILLS_REPO: "wip", "my-org/skills": "beta", "my-org/other": None}
