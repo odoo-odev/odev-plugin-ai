@@ -348,12 +348,20 @@ class BwrapSandbox(Sandbox):
             cmd.extend(["--tmpfs", str(masked_dst)])
 
     def _add_postgres_socket_binds(self, cmd: list[str], proxy_dir: Path) -> None:
-        """Expose the ephemeral PG socket dir at /var/run/postgresql + /tmp symlink."""
+        """Expose the ephemeral PG socket dir where every libpq build looks for it.
+
+        Debian and the psycopg2 wheels default to /var/run/postgresql, Arch and Fedora to
+        /run/postgresql, and some builds to /tmp. In the guest /var/run is a plain directory,
+        not the host's symlink to /run, so both paths are bound.
+        """
         cmd.extend(
             [
                 "--bind",
                 str(proxy_dir),
                 "/var/run/postgresql",
+                "--bind",
+                str(proxy_dir),
+                "/run/postgresql",
                 "--symlink",
                 "/var/run/postgresql/.s.PGSQL.5432",
                 "/tmp/.s.PGSQL.5432",  # noqa: S108 - where libpq looks for the socket, in the guest
