@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timedelta
 
 from odev.common.config import Section
@@ -60,6 +61,68 @@ class AiSection(Section):
     def set_favorite_model(self, cli: str, model: str):
         """Set the favorite model specifically for the given CLI agent."""
         self.set(f"favorite_model_{cli}", model)
+
+
+class AiMacosSection(Section):
+    """Settings of the macOS AI sandbox backends, meaningless on Linux (which only has `bwrap`)."""
+
+    _name = "ai_macos"
+
+    DEFAULT_CONTAINER_IMAGE = "odev-ai-sandbox:latest"
+    """The image this plugin's `Dockerfile` builds, and the only one it offers to build."""
+
+    @property
+    def sandbox_backend(self) -> str:
+        """Which AI sandbox backend to use on macOS, chosen once and remembered.
+
+        'ask' prompts for a choice the next time an agent starts, then remembers it as
+        'apple-container' (a Linux microVM, the strongest isolation) or 'seatbelt'
+        (sandbox-exec, lighter, nothing to build). Set back to 'ask' to be asked again.
+        """
+        return self.get("sandbox_backend", "ask")
+
+    @sandbox_backend.setter
+    def sandbox_backend(self, value: str):
+        if value not in ("ask", "apple-container", "seatbelt"):
+            raise ValueError(f"'ai_macos.sandbox_backend' must be 'ask', 'apple-container' or 'seatbelt', got {value!r}")
+
+        self.set("sandbox_backend", value)
+
+    @property
+    def container_cpus(self) -> str:
+        """Number of CPUs of the Apple container microVM."""
+        return self.get("container_cpus", "4")
+
+    @container_cpus.setter
+    def container_cpus(self, value: str):
+        if not str(value).isdecimal() or int(value) < 1:
+            raise ValueError(f"'ai_macos.container_cpus' must be a positive integer, got {value!r}")
+
+        self.set("container_cpus", str(value))
+
+    @property
+    def container_memory(self) -> str:
+        """Memory of the Apple container microVM, with an optional K, M, G, T or P suffix (e.g. 4g)."""
+        return self.get("container_memory", "4g")
+
+    @container_memory.setter
+    def container_memory(self, value: str):
+        if not re.fullmatch(r"[1-9]\d*[KkMmGgTtPp]?", str(value)):
+            raise ValueError(f"'ai_macos.container_memory' must be a size such as '4g' or '2048m', got {value!r}")
+
+        self.set("container_memory", str(value))
+
+    @property
+    def container_image(self) -> str:
+        """Image the Apple container microVM runs the agent in. A custom image must be built manually (see `Dockerfile`)."""
+        return self.get("container_image", self.DEFAULT_CONTAINER_IMAGE)
+
+    @container_image.setter
+    def container_image(self, value: str):
+        if not str(value).strip():
+            raise ValueError("'ai_macos.container_image' cannot be empty")
+
+        self.set("container_image", str(value).strip())
 
 
 class SkillsSection(Section):

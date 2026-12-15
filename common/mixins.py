@@ -203,7 +203,7 @@ class AICommandMixin:
             sandbox_cls = get_sandbox_class()
         except RuntimeError as e:
             console.print(f"\n[bold red]Error:[/] {e}")
-            raise self.error(str(e)) from e
+            raise self.error("AI sandbox backend is not available on this host.") from e
 
         supported, message = sandbox_cls.check_support()
         if supported:

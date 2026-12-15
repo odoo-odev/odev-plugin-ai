@@ -9,6 +9,7 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 from abc import ABC, abstractmethod
@@ -503,6 +504,27 @@ class Sandbox(OdevFrameworkMixin, ABC):
             hcf = host_home / rel_dir / cf
             if hcf.exists():
                 shutil.copy2(hcf, target_dir / cf)
+
+    @staticmethod
+    def _write_secrets(sandbox_tmp: Path, secrets: list[tuple[str, str]]) -> Path | None:
+        """Write secrets to a 0600 env file inside mounted `sandbox_tmp`, for a launcher to source.
+
+        Keeping them in a file a launcher script sources - rather than on the backend's own
+        argv or in the environment handed to the sandboxed process directly - keeps them out
+        of `ps` listings. Returns None, writing nothing, when there are no secrets to pass.
+        """
+        if not secrets:
+            return None
+
+        env_file = sandbox_tmp / "secrets.env"
+        body_lines = [f"export {key}={shlex.quote(val)}" for key, val in secrets]
+        # Create the file as 0600 from the start: write_text() then chmod() would leave a window
+        # in which the secrets are readable with the process' default umask.
+        env_file.unlink(missing_ok=True)
+        fd = os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, stat.S_IRUSR | stat.S_IWUSR)
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(body_lines) + "\n")
+        return env_file
 
     @staticmethod
     def _cleanup_paths(paths: list[Path]) -> None:

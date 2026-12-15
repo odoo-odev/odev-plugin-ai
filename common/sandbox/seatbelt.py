@@ -24,7 +24,6 @@ Important caveats vs. bwrap:
 import contextlib
 import os
 import shlex
-import stat
 import subprocess
 from pathlib import Path
 
@@ -305,20 +304,6 @@ class SeatbeltSandbox(Sandbox):
         lines.extend(f"(allow file-write* (subpath {_sbpl_quote(p)}))" for p in rw_subpaths)
 
         return "\n".join(lines) + "\n"
-
-    def _write_secrets(self, sandbox_tmp: Path, secrets: list[tuple[str, str]]) -> Path | None:
-        """Write secrets to a 0600 env file. Returns the path or None if no secrets."""
-        if not secrets:
-            return None
-        env_file = sandbox_tmp / "secrets.env"
-        # Build content: KEY=VAL with single-quoted values (escape embedded single quotes)
-        body_lines: list[str] = []
-        for key, val in secrets:
-            quoted = "'" + val.replace("'", "'\\''") + "'"
-            body_lines.append(f"export {key}={quoted}")
-        env_file.write_text("\n".join(body_lines) + "\n")
-        env_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
-        return env_file
 
     def _write_launcher(
         self,

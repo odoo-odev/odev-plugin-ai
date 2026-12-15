@@ -62,7 +62,8 @@ select your preferred LLM provider and enter the corresponding API key.
 ## Commands
 
 The plugin adds standalone commands and enhances three existing `odev` commands with an `--ai` flag. All of them
-launch a CLI AI agent sandboxed with `bwrap`, pre-loaded with the relevant [skills](#skills).
+launch a CLI AI agent sandboxed with `bwrap` on Linux, or on macOS with either Seatbelt or an Apple container (asked on
+first run, stored in `ai_macos.sandbox_backend`), pre-loaded with the relevant [skills](#skills).
 
 | Command | Description |
 | --- | --- |
