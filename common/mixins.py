@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -167,6 +168,13 @@ class AICommandMixin:
     headless = args.Flag(
         aliases=["-H", "--headless"],
         description="Run the AI agent in non-interactive (headless) mode.",
+        default=False,
+    )
+
+    structured = args.Flag(
+        aliases=["--structured"],
+        description="Talk to the agent in JSON lines on stdin/stdout instead of a terminal, for an app "
+        "showing the conversation (Claude only). odev's own messages go to stderr.",
         default=False,
     )
 
@@ -337,6 +345,11 @@ class AICommandMixin:
 
         if self.args.headless:
             self.console.bypass_prompt = True
+        if self.args.structured:
+            # stdout carries the agent's JSON stream: odev's own output must not mix into it, and
+            # the app in front answers the questions odev would ask in a terminal.
+            self.console.file = sys.stderr
+            self.console.bypass_prompt = True
 
         final_cli = self._resolve_cli()
         self._ensure_cli_installed(final_cli)
@@ -350,6 +363,10 @@ class AICommandMixin:
             edit=self.args.edit,
             profile=self.args.profile or os.environ.get("ODESK_PROFILE") or None,
         )
+        if self.args.structured:
+            if final_cli != "claude":
+                raise self.error(f"--structured is only available with Claude, not {final_cli}.")
+            agent.handler.structured = True
         self._auto_update_cli(agent, final_cli)
         return agent
 

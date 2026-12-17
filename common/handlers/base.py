@@ -104,6 +104,10 @@ class BaseAgentHandler:
     #: ``AGENTS.md``, the agent learns about the sandbox from the ``SANDBOX.md`` it imports.
     instructions_file: str | None = None
 
+    #: Set by ``--structured``: the agent talks in JSON lines on stdin/stdout to the app showing
+    #: the conversation, instead of drawing on a terminal. Claude only.
+    structured: bool = False
+
     def __init__(self, cli, host_home, odev):
         self.cli = cli
         self.host_home = host_home

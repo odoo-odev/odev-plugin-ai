@@ -40,6 +40,19 @@ DEFAULT_PERMISSION_MODE = "acceptEdits"
 """The mode of a session started without -y when the user's Claude settings name none."""
 
 
+STRUCTURED_FLAGS = (
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool",
+    "stdio",
+)
+
+
 class ClaudeHandler(BaseAgentHandler):
     system_prompt_flag = "--append-system-prompt"
     instructions_file = ".claude/CLAUDE.md"
@@ -201,6 +214,11 @@ class ClaudeHandler(BaseAgentHandler):
         # The real binary by its absolute path: the sandbox PATH has ~/.local/bin ahead
         # of /usr/bin, where installers may have put a `claude` wrapper running odev.
         cmd = [which_agent("claude") or "claude"]
+        if self.structured:
+            # The app in front sends the messages and answers the permission requests on stdin
+            # (see --structured): the first prompt comes that way too.
+            cmd.extend(STRUCTURED_FLAGS)
+            prompt = None
         if prompt:
             if headless:
                 cmd.extend(["-p", prompt])
