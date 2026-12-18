@@ -174,7 +174,7 @@ class AICommandMixin:
     structured = args.Flag(
         aliases=["--structured"],
         description="Talk to the agent in JSON lines on stdin/stdout instead of a terminal, for an app "
-        "showing the conversation (Claude only). odev's own messages go to stderr.",
+        "showing the conversation (Claude, Antigravity, Copilot and OpenCode). odev's own messages go to stderr.",
         default=False,
     )
 
@@ -364,8 +364,8 @@ class AICommandMixin:
             profile=self.args.profile or os.environ.get("ODESK_PROFILE") or None,
         )
         if self.args.structured:
-            if final_cli != "claude":
-                raise self.error(f"--structured is only available with Claude, not {final_cli}.")
+            if not agent.handler.structured_protocol:
+                raise self.error(f"--structured is not available with {final_cli}.")
             agent.handler.structured = True
         self._auto_update_cli(agent, final_cli)
         return agent

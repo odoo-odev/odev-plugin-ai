@@ -13,7 +13,13 @@ from .base import BaseAgentHandler, which_agent
 logger = logging.getLogger(__name__)
 
 
+#: Antigravity's JSON lines: one user message per line on stdin, its steps on stdout. ``--print``
+#: takes the prompt as its value: empty, the messages come from stdin.
+STRUCTURED_FLAGS = ("--input-format", "stream-json", "--output-format", "stream-json", "--print=")
+
+
 class AgyHandler(BaseAgentHandler):
+    structured_protocol = "agy"
     instructions_file = ".gemini/GEMINI.md"
     # `agy --continue` reads Antigravity's own conversation store, which is the only
     # thing that knows which of its conversations is resumable.
@@ -99,7 +105,11 @@ class AgyHandler(BaseAgentHandler):
                 logger.warning(f"Could not seed the Antigravity credentials from Gemini's: {e}")
 
         cmd = ["agy"]
-        if prompt:
+        if self.structured:
+            # agy has no way to ask the app: what its mode does not allow is refused, and said
+            # so in its result (denied_actions).
+            cmd.extend(STRUCTURED_FLAGS)
+        elif prompt:
             cmd.extend(["-p" if headless else "-i", prompt])
         if resume:
             if resume == "latest":
