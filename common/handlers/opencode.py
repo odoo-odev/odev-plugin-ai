@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 
 class OpenCodeHandler(ClaudeHandler):
+    structured_protocol = "acp"
     resolves_latest_natively = True
     """``--continue`` resumes opencode's last session: its sessions are not where Claude keeps its own."""
     instructions_file = ".config/opencode/AGENTS.md"
@@ -62,6 +63,10 @@ class OpenCodeHandler(ClaudeHandler):
         if not binary:
             logger.error("The opencode program was not found: install it, then start again.")
             return []
+        if self.structured:
+            # The app opens (or loads) the session and sends the prompts over ACP; opencode's own
+            # permissions still apply, its questions go to the app.
+            return [binary, "acp"]
         # `run` answers one prompt and exits: only for headless runs. A session the user
         # works in is opencode's own interface, the prompt given as its first message.
         # The extra folders need no flag: opencode has none, they are mounted in the sandbox.

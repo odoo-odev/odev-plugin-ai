@@ -54,6 +54,7 @@ STRUCTURED_FLAGS = (
 
 
 class ClaudeHandler(BaseAgentHandler):
+    structured_protocol = "claude"
     system_prompt_flag = "--append-system-prompt"
     instructions_file = ".claude/CLAUDE.md"
     # The folders the user opened next to the main one come in through --add-dir, whose
