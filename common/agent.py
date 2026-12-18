@@ -12,6 +12,7 @@ from odev.common.logging import logging
 from odev.common.mixins.framework import OdevFrameworkMixin
 
 from .agents_md import SANDBOX_PATH, sandbox_md_ready
+from .clipboard_relay import ClipboardRelay, detect_asker, host_clipboard_readable
 from .editor import PromptEditingAbortedError, edit_prompt
 from .handlers import get_agent_handler
 from .mcp import McpSetup, load_folder_servers
@@ -324,6 +325,9 @@ class AgentCLI(OdevFrameworkMixin):
                 # Whatever happens before the agent ends (an error, Ctrl+C at a prompt): the proxy,
                 # its sockets and its folders must not outlive the run.
                 stop.callback(self._end_net_session, net)
+            relay = self._start_clipboard_relay(stop)
+            if relay:
+                final_binds.append((relay.folder, relay.folder, True, False))
 
             prompt, system_prompt_args = self._hand_environment_note(
                 prompt, net, playground, final_binds, database, cwd, host_home
@@ -384,6 +388,31 @@ class AgentCLI(OdevFrameworkMixin):
             )
 
             return self.sandbox.execute(spec)
+
+    def _start_clipboard_relay(self, stop: contextlib.ExitStack) -> ClipboardRelay | None:
+        """Relay the images pasted from a terminal, asked about on the host (see `common.clipboard_relay`).
+
+        Only on Linux, with a display the sandbox does not reach, and someone to ask: Odesk relays
+        its own pastes (``--clipboard``), and with `ai.display` on the agent reads the clipboard itself.
+        """
+        if self.clipboard is not None or self.headless or not sys.platform.startswith("linux"):
+            return None
+        if self.config.ai.display == "on" or not host_clipboard_readable():
+            return None
+        ask = detect_asker()
+        if ask is None:
+            logger.info("Pasted images will not reach the agent: install zenity to be asked about them.")
+            return None
+        folder = Path(tempfile.mkdtemp(prefix="odev-ai-clip-"))
+        stop.callback(shutil.rmtree, folder, ignore_errors=True)
+        stop.enter_context(PostgresSandbox.claim_dirs(folder))
+        relay = ClipboardRelay(folder.resolve(), f"The {self.cli} agent", ask)
+        relay.start()
+        stop.callback(relay.stop)
+        # The stand-ins come first on the sandbox's PATH (see `_build_sandbox_path`), for this run only.
+        self.clipboard = relay.folder
+        stop.callback(setattr, self, "clipboard", None)
+        return relay
 
     def _start_net_session(self, cwd: str) -> NetSession | None:
         """Start the proxy the sandbox reaches the internet through, when `ai.net_filter` is on or audit."""

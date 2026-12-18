@@ -210,6 +210,10 @@ of the first message.
   reads and writes the clipboard, sees the screen and types into your windows; browsers (Odoo tours) run headless
   without it. An agent then cannot read the clipboard itself: with `--clipboard <empty folder>` (Odesk passes it), odev
   puts `xclip`, `wl-paste` and `xsel` stand-ins there that serve only the image Odesk saves in it when you paste one.
+  From a terminal, the same stand-ins ask odev on your machine: when the agent wants the clipboard's image (Ctrl+V in
+  Claude Code), you get a dialog (zenity, kdialog, a notification, or a tmux popup) and the image reaches the agent only
+  once you click Allow. Text never does: your terminal pastes it as typed input. Without your yes, the agent only learns
+  whether the clipboard holds an image.
 - **Your DNS resolver's socket** (systemd-resolved): it answers lookups whatever the network, so names could carry
   data out unseen by the network filter. With the filter on, the sandbox has no resolver at all (the proxy resolves
   names); with it off, only the resolver's `resolv.conf` file.
