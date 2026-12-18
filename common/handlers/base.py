@@ -117,6 +117,8 @@ class BaseAgentHandler:
         self.cli = cli
         self.host_home = host_home
         self.odev = odev
+        #: A settings file of the agent passed to the session (Claude only, see ``--settings``).
+        self.settings_file: Path | None = None
 
     def get_config_dirs(self):
         """Return the agent's config folders, relative to the home.

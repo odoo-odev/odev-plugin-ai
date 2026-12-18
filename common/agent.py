@@ -76,6 +76,7 @@ class AgentCLI(OdevFrameworkMixin):
         headless: bool = False,
         edit: bool = False,
         profile: str | None = None,
+        settings: Path | None = None,
     ):
         super().__init__()
         host_home = Path.home().resolve()
@@ -96,6 +97,7 @@ class AgentCLI(OdevFrameworkMixin):
             # be run without a terminal in front of it.
             logger.warning("Ignoring --edit: there is no terminal to edit the prompt in when running headless.")
         self.handler = get_agent_handler(cli, host_home, Odev())
+        self.handler.settings_file = settings
         self.sandbox = get_sandbox(
             cli=cli,
             handler=self.handler,
@@ -137,6 +139,10 @@ class AgentCLI(OdevFrameworkMixin):
         rw = [host_home / d for d in self.handler.get_session_dirs(cwd)]
         # ~/.gitconfig is not among them: git on the host runs what it names (core.sshCommand,
         # core.pager, aliases…), so the sandbox reads it only (see the sandbox backends).
+
+        # Claude reads its --settings file from inside the sandbox, at the same path: read only.
+        if self.handler.settings_file:
+            ro.append(self.handler.settings_file)
 
         # The current directory's `.env` is not mounted on its own: in a working folder the agent
         # already sees it, scanned with the folder; outside one it would be handed unscanned.

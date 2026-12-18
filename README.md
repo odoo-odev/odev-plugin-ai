@@ -107,6 +107,7 @@ These options are shared by every AI command above (and by the commands that oth
 | --- | --- |
 | `--cli <agent>` | The CLI AI agent to use: `claude`, `agy`, `copilot` or `opencode-cli` (the `opencode` program, found on PATH or in `~/.opencode/bin`, where its installer puts it). |
 | `--model <model>` | The specific model to use for the chosen agent. |
+| `--settings <file>` | Claude only: a Claude Code settings file for the session (`claude --settings`), for example the `env` of another inference server (`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_MODEL`…). The file is visible in the sandbox at the same path. Defaults to `odev config ai.claude_settings <file>`; `--settings=` starts without it. |
 | `-y`, `--yolo` | Automatically accept all AI commands (YOLO mode). Without it, each agent asks as its own settings say. |
 | `-H`, `--headless` | Run the agent non-interactively; nothing is asked on the terminal. |
 | `--structured` | Talk to the agent in JSON lines on stdin/stdout instead of a terminal, for an app that shows the conversation, such as Odesk's chat view: Claude in its `stream-json` (permission requests included), Copilot (`copilot --acp`), OpenCode (`opencode acp`) and Antigravity (`agy acp`) in the Agent Client Protocol, where the app opens or loads the session, picks the model and answers the permission requests. The agent still runs in the sandbox; odev's own messages go to stderr and it asks nothing on the terminal. |
