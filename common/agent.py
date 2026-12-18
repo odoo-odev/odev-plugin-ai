@@ -60,6 +60,7 @@ class AgentCLI(OdevFrameworkMixin):
         headless: bool = False,
         edit: bool = False,
         profile: str | None = None,
+        settings: Path | None = None,
     ):
         super().__init__()
         host_home = Path.home().resolve()
@@ -78,6 +79,7 @@ class AgentCLI(OdevFrameworkMixin):
             # be run without a terminal in front of it.
             logger.warning("Ignoring --edit: there is no terminal to edit the prompt in when running headless.")
         self.handler = get_agent_handler(cli, host_home, Odev())
+        self.handler.settings_file = settings
         self.sandbox = get_sandbox(
             cli=cli,
             handler=self.handler,
@@ -118,6 +120,10 @@ class AgentCLI(OdevFrameworkMixin):
             p = host_home / node_dir
             if p.exists():
                 agent_dirs.append(p)
+
+        # Claude reads its --settings file from inside the sandbox, at the same path.
+        if self.handler.settings_file:
+            agent_files.append(self.handler.settings_file)
 
         # Include .env if it exists in the current directory
         env_file = Path.cwd() / ".env"

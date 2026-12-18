@@ -28,6 +28,19 @@ class AiSection(Section):
         self.set("cli", value)
 
     @property
+    def claude_settings(self) -> str:
+        """A Claude Code settings file passed to every Claude session (``claude --settings``), or ''.
+
+        Typically the ``env`` of another inference server (``ANTHROPIC_BASE_URL``,
+        ``ANTHROPIC_AUTH_TOKEN``, ``ANTHROPIC_MODEL``...). ``--settings`` on the command line wins.
+        """
+        return self.get("claude_settings", "")
+
+    @claude_settings.setter
+    def claude_settings(self, value: str):
+        self.set("claude_settings", value)
+
+    @property
     def favorite_cli(self) -> str:
         """The default AI CLI agent to use."""
         return self.get("favorite_cli", self.cli or "claude")
