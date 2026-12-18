@@ -13,13 +13,13 @@ from .base import BaseAgentHandler, which_agent
 logger = logging.getLogger(__name__)
 
 
-#: Antigravity's JSON lines: one user message per line on stdin, its steps on stdout. ``--print``
-#: takes the prompt as its value: empty, the messages come from stdin.
-STRUCTURED_FLAGS = ("--input-format", "stream-json", "--output-format", "stream-json", "--print=")
+#: Antigravity's Agent Client Protocol server: the app opens or loads the conversation, sends the
+#: prompts, picks the model and answers the permission questions over JSON-RPC on stdin/stdout.
+STRUCTURED_COMMAND = ("agy", "acp")
 
 
 class AgyHandler(BaseAgentHandler):
-    structured_protocol = "agy"
+    structured_protocol = "acp"
     instructions_file = ".gemini/GEMINI.md"
     # `agy --continue` reads Antigravity's own conversation store, which is the only
     # thing that knows which of its conversations is resumable.
@@ -102,12 +102,11 @@ class AgyHandler(BaseAgentHandler):
                 # sandbox with nothing on screen to say why.
                 logger.warning(f"Could not seed the Antigravity credentials from Gemini's: {e}")
 
-        cmd = ["agy"]
         if self.structured:
-            # agy has no way to ask the app: what its mode does not allow is refused, and said
-            # so in its result (denied_actions).
-            cmd.extend(STRUCTURED_FLAGS)
-        elif prompt:
+            return self._structured_command(all_candidate_paths, yolo)
+
+        cmd = ["agy"]
+        if prompt:
             cmd.extend(["-p" if headless else "-i", prompt])
         if resume:
             if resume == "latest":
@@ -118,6 +117,17 @@ class AgyHandler(BaseAgentHandler):
             cmd.append("--dangerously-skip-permissions")
         if model and model != "auto":
             cmd.extend(["--model", model])
+        for path in self._guest_paths(all_candidate_paths):
+            cmd.extend(["--add-dir", path])
+        return cmd
+
+    def _structured_command(self, all_candidate_paths, yolo: bool) -> list[str]:
+        """``agy acp``: no prompt, conversation nor model here, the app sends them over ACP; it also
+        answers the questions of agy's default mode (edits, commands).
+        """
+        cmd = list(STRUCTURED_COMMAND)
+        if yolo:
+            cmd.append("--dangerously-skip-permissions")
         for path in self._guest_paths(all_candidate_paths):
             cmd.extend(["--add-dir", path])
         return cmd

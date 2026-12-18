@@ -15,7 +15,7 @@ def command(handler, prompt: str | None = "Fix the invoice", resume: str | None 
 
 def test_each_agent_names_the_protocol_it_speaks(tmp_path: Path) -> None:
     assert ClaudeHandler("claude", tmp_path, None).structured_protocol == "claude"
-    assert agy.AgyHandler("agy", tmp_path, None).structured_protocol == "agy"
+    assert agy.AgyHandler("agy", tmp_path, None).structured_protocol == "acp"
     assert copilot.CopilotHandler("copilot", tmp_path, None).structured_protocol == "acp"
     assert opencode.OpenCodeHandler("opencode-cli", tmp_path, None).structured_protocol == "acp"
 
@@ -35,8 +35,14 @@ def test_opencode_speaks_acp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert cmd == ["/usr/bin/opencode", "acp"]
 
 
-def test_agy_reads_its_messages_from_stdin(tmp_path: Path) -> None:
-    cmd = command(agy.AgyHandler("agy", tmp_path, None))
-    assert cmd[1 : 1 + len(agy.STRUCTURED_FLAGS)] == list(agy.STRUCTURED_FLAGS)
+def test_agy_speaks_acp(tmp_path: Path) -> None:
+    handler = agy.AgyHandler("agy", tmp_path, None)
+    cmd = command(handler, resume="abc")
+    assert cmd[:2] == ["agy", "acp"]
+    # The app sends the prompt, loads the conversation and picks the model over ACP.
     assert "Fix the invoice" not in cmd
+    assert "--conversation" not in cmd
     assert "--dangerously-skip-permissions" not in cmd
+    handler.structured = True
+    yolo = handler.get_command(None, None, [], None, headless=False, yolo=True)
+    assert yolo == ["agy", "acp", "--dangerously-skip-permissions"]
