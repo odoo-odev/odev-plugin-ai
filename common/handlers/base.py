@@ -104,6 +104,15 @@ class BaseAgentHandler:
     #: ``AGENTS.md``, the agent learns about the sandbox from the ``SANDBOX.md`` it imports.
     instructions_file: str | None = None
 
+    #: Set by ``--structured``: the agent talks in JSON lines on stdin/stdout to the app showing
+    #: the conversation, instead of drawing on a terminal.
+    structured: bool = False
+
+    #: The JSON lines an agent speaks with ``--structured``, for the app to read them: ``claude``
+    #: (Claude Code's stream-json), ``acp`` (the Agent Client Protocol) or ``agy`` (Antigravity's
+    #: stream-json). None when the agent has no such mode.
+    structured_protocol: str | None = None
+
     def __init__(self, cli, host_home, odev):
         self.cli = cli
         self.host_home = host_home
