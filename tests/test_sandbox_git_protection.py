@@ -65,6 +65,17 @@ def test_single_repo_pins_git_dir_and_protects_hooks_and_config(tmp_path: Path) 
     ]
 
 
+def test_missing_hooks_folder_is_created_and_protected(tmp_path: Path) -> None:
+    """A repository without a hooks folder must not let the agent create one git would run on the host."""
+    git_dir = _make_repo(tmp_path)
+    (git_dir / "hooks").rmdir()
+
+    result = collect_git_protection_binds([_bind(tmp_path)])
+
+    assert (git_dir / "hooks").is_dir()
+    assert (git_dir / "hooks", git_dir / "hooks", True) in result
+
+
 def test_recursive_discovery_finds_nested_repos_and_worktrees(tmp_path: Path) -> None:
     repo_a = _make_repo(tmp_path / "repo_a")
     nested = _make_repo(tmp_path / "repo_a" / "vendor" / "nested_repo")
@@ -235,14 +246,19 @@ def test_bwrap_layers_git_protection_after_workspace_binds(tmp_path: Path) -> No
 
     sandbox = BwrapSandbox.__new__(BwrapSandbox)
     cmd: list[str] = []
-    sandbox._apply_final_bindings(
-        cmd=cmd,
-        agent_dirs=[],
-        agent_files=[],
+    spec = ExecutionSpec(
+        agent_cmd=["claude"],
         final_binds=[_bind(workspace)],
-        host_home=tmp_path / "home",
+        agent_dirs=[],
+        env={},
+        secrets=[],
+        cwd=str(workspace),
         playground=tmp_path / "playground",
+        sandbox_tmp=tmp_path / "tmp",
+        proxy_dir=tmp_path / "pg",
+        pg_data_dir=tmp_path / "pgdata",
     )
+    sandbox._apply_final_bindings(cmd, spec, tmp_path / "home")
 
     ws_idx = cmd.index(str(workspace))
     git_idx = cmd.index(str(git_dir))
@@ -266,12 +282,10 @@ def test_seatbelt_denies_git_hooks_and_config_after_rw_allow(tmp_path: Path) -> 
     wt_git.write_text(f"gitdir: {git_dir}\n")
 
     sandbox = SeatbeltSandbox.__new__(SeatbeltSandbox)
-    sandbox._discover_ide_sockets = list
     spec = ExecutionSpec(
         agent_cmd=["claude"],
         final_binds=[_bind(workspace)],
         agent_dirs=[],
-        agent_files=[],
         env={},
         secrets=[],
         cwd=str(workspace),
@@ -281,15 +295,9 @@ def test_seatbelt_denies_git_hooks_and_config_after_rw_allow(tmp_path: Path) -> 
         pg_data_dir=tmp_path / "pgdata",
     )
 
-    profile = sandbox._build_profile(
-        spec=spec,
-        host_home=tmp_path / "home",
-        chrome_wrapper=tmp_path / "chrome",
-        secrets_file=None,
-        launcher=tmp_path / "launcher.sh",
-    )
+    profile = sandbox._build_profile(spec=spec, host_home=tmp_path / "home")
 
-    allow_line = f'(allow file-write* (subpath "{workspace.resolve()}"))'
+    allow_line = f'(allow file-read* file-write* (subpath "{workspace.resolve()}"))'
     deny_hooks = f'(deny file-write* (subpath "{(git_dir / "hooks").resolve()}"))'
     deny_config = f'(deny file-write* (literal "{(git_dir / "config").resolve()}"))'
     deny_wt = f'(deny file-write* (literal "{wt_git.resolve()}"))'
@@ -322,3 +330,30 @@ def test_collect_protected_config_masks_covers_odesk_dirs(tmp_path):
 
     # Read-only or unrelated binds produce no mask.
     assert collect_protected_config_masks([_bind(odesk_cfg, ro=True), _bind(other)], home) == []
+
+
+def test_seatbelt_secrets_stay_denied_under_a_writable_parent(tmp_path: Path) -> None:
+    """A writable home or ~/.config must not lift the deny on ~/.ssh or Odesk's settings (last rule wins)."""
+    home = tmp_path / "home"
+    (home / ".ssh").mkdir(parents=True)
+    sandbox = SeatbeltSandbox.__new__(SeatbeltSandbox)
+    spec = ExecutionSpec(
+        agent_cmd=["claude"],
+        final_binds=[_bind(home)],
+        agent_dirs=[],
+        env={},
+        secrets=[],
+        cwd=str(home),
+        playground=tmp_path / "playground",
+        sandbox_tmp=tmp_path / "tmp",
+        proxy_dir=tmp_path / "pg",
+        pg_data_dir=tmp_path / "pgdata",
+        pg_process=object(),
+    )
+
+    profile = sandbox._build_profile(spec=spec, host_home=home).splitlines()
+
+    allow_home = profile.index(f'(allow file-read* file-write* (subpath "{home.resolve()}"))')
+    deny_ssh = profile.index(f'(deny file-read* file-write* (subpath "{(home / ".ssh").resolve()}"))')
+    assert allow_home < deny_ssh
+    assert not any(str((tmp_path / "pgdata").resolve()) in line for line in profile)

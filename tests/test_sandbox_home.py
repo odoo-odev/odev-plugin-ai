@@ -78,6 +78,15 @@ def test_home_itself_uses_playground(home: Path) -> None:
     assert _sandbox_dirs(home, home) == [str(home / "odev" / "playground")]
 
 
+def test_system_and_secret_folders_use_playground(home: Path) -> None:
+    (home / ".ssh" / "keys").mkdir(parents=True)
+    playground = [str(home / "odev" / "playground")]
+    assert _sandbox_dirs(home, Path("/")) == playground
+    assert _sandbox_dirs(home, Path("/etc")) == playground
+    assert _sandbox_dirs(home, home / ".ssh" / "keys") == playground
+    assert _sandbox_dirs(home, home / ".config") == playground
+
+
 def test_plain_folder_inside_a_root_folder_is_used(home: Path) -> None:
     # The change: a non-git folder deeper than a top-level home folder opens in place,
     # rather than being redirected to the playground.
@@ -88,16 +97,19 @@ def test_sandbox_flag_forces_the_playground(home: Path) -> None:
     assert _sandbox_dirs(home, home / "project", sandbox=True) == [str(home / "odev" / "playground")]
 
 
-def test_without_xdg_config_only_home_is_guarded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_without_xdg_config_the_usual_names_are_guarded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """macOS, WSL or a minimal Linux have no user-dirs.dirs: Downloads must not be handed whole there either."""
     bare = tmp_path / "bare"
     (bare / "odev").mkdir(parents=True)
-    (bare / "Downloads").mkdir()
+    (bare / "Downloads" / "project").mkdir(parents=True)
+    (bare / "work").mkdir()
     monkeypatch.setenv("HOME", str(bare))
     monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
-    # No user-dirs.dirs: the names are unknown, so a top-level folder opens in place...
-    assert _sandbox_dirs(bare, bare / "Downloads") == [str(bare / "Downloads")]
-    # ...but the home directory itself is still guarded.
-    assert _sandbox_dirs(bare, bare) == [str(bare / "odev" / "playground")]
+    playground = [str(bare / "odev" / "playground")]
+    assert _sandbox_dirs(bare, bare / "Downloads") == playground
+    assert _sandbox_dirs(bare, bare) == playground
+    assert _sandbox_dirs(bare, bare / "Downloads" / "project") == [str(bare / "Downloads" / "project")]
+    assert _sandbox_dirs(bare, bare / "work") == [str(bare / "work")]
 
 
 # --- note to the agent -----------------------------------------------------------
@@ -240,3 +252,21 @@ def test_no_rust_environment_without_rustup(tmp_path: Path) -> None:
     env = AgentCLI._build_env(agent, tmp_path, "/usr/bin", None)
     assert "RUSTUP_HOME" not in env
     assert "CARGO_HOME" not in env
+
+
+def test_rescue_never_goes_through_a_planted_link(tmp_path: Path) -> None:
+    """A link left under the name the rescue folder would take does not redirect the move (audit H4)."""
+    home, odev_home, elsewhere = tmp_path / "sandbox-home", tmp_path / "odev", tmp_path / "elsewhere"
+    home.mkdir()
+    elsewhere.mkdir()
+    (odev_home / "playground").mkdir(parents=True)
+    for second in range(3):
+        (odev_home / "playground" / f"recovered-20990101-00000{second}").symlink_to(elsewhere)
+    (home / "report.txt").write_text("x")
+
+    sandbox = SimpleNamespace(odev=SimpleNamespace(home_path=odev_home))
+    target = Sandbox._rescue_home_files(sandbox, home, set())
+
+    assert not target.is_symlink()
+    assert (target / "report.txt").is_file()
+    assert not any(elsewhere.iterdir())

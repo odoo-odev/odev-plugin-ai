@@ -64,25 +64,15 @@ class ClaudeHandler(BaseAgentHandler):
     def get_config_dirs(self):
         return [".claude", ".config/claude"]
 
-    def get_persistent_dirs(self):
-        return [".claude", ".config/claude", ".opencode"]
-
     def get_config_files(self):
         return [".claude.json"]
 
-    def get_creds_files(self):
-        return [
-            "claude-credentials.json",
-            ".credentials.json",
-            "hosts.json",
-            "hosts.yml",
-            "config.yml",
-            "settings.json",
-            "policy-limits.json",
-        ]
+    def get_session_dirs(self, cwd: str) -> list[str]:
+        # This folder's conversations only: the others hold what other customers' sessions read.
+        return [f".claude/projects/{NON_SLUG_CHARACTERS.sub('-', cwd)}"]
 
-    def get_global_config_name(self):
-        return ".claude.json"
+    def get_login_files(self) -> list[str]:
+        return [".claude/.credentials.json"]
 
     def get_agent_config_rel_path(self):
         return ".claude"

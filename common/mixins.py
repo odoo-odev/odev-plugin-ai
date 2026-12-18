@@ -26,12 +26,12 @@ from odev.common.version import OdooVersion
 
 from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
 from odev.plugins.odev_plugin_ai.common.agents_md import ensure_agents_md, ensure_sandbox_md
+from odev.plugins.odev_plugin_ai.common.clipboard import ClipboardFolderError, prepare_clipboard
 from odev.plugins.odev_plugin_ai.common.handlers.base import find_agent
 from odev.plugins.odev_plugin_ai.common.sandbox import get_sandbox_class
 from odev.plugins.odev_plugin_ai.common.sandbox.base import (
     forget_git_entries,
     prefetch_git_entries,
-    writable_infrastructure,
 )
 from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report
 from odev.plugins.odev_plugin_ai.common.skills import (
@@ -48,6 +48,61 @@ _USER_DIR_LINE = re.compile(r'^\s*XDG_[A-Z_]+_DIR\s*=\s*"(?P<path>.*)"\s*$')
 """A line of the freedesktop ``user-dirs.dirs`` file, e.g. ``XDG_DOWNLOAD_DIR="$HOME/..."``."""
 
 
+USUAL_USER_DIRS = (
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Library",
+    "Movies",
+    "Music",
+    "Pictures",
+    "Public",
+    "Templates",
+    "Videos",
+)
+"""The personal folders' usual names, for a home without ``user-dirs.dirs``."""
+
+SYSTEM_DIRS = frozenset(
+    Path(d)
+    for d in (
+        "/",
+        "/Applications",
+        "/Library",
+        "/System",
+        "/Users",
+        "/Volumes",
+        "/bin",
+        "/boot",
+        "/etc",
+        "/home",
+        "/lib",
+        "/opt",
+        "/private",
+        "/root",
+        "/sbin",
+        "/srv",
+        "/usr",
+        "/var",
+    )
+)
+"""System folders, never a working directory (a project below ``/opt`` or ``/srv`` is fine)."""
+
+SECRET_DIRS = (".aws", ".config/gh", ".config/odev", ".docker", ".gnupg", ".kube", ".password-store", ".ssh")
+"""Folders of the home holding keys, tokens or odev's own settings, nothing inside them handed to an agent."""
+
+SETTINGS_ROOTS = (".config", ".local", ".local/share")
+"""Settings folders of the home, too broad as a whole."""
+
+
+def is_sensitive_dir(target: Path, home: Path) -> bool:
+    """Return whether ``target`` (resolved) is a system folder or holds the user's keys or settings."""
+    return (
+        target in SYSTEM_DIRS
+        or any(target == home / d or home / d in target.parents for d in SECRET_DIRS)
+        or any(target == home / d for d in SETTINGS_ROOTS)
+    )
+
+
 def home_root_folders(home: Path) -> set[Path]:
     """Return the personal top-level folders sitting directly under ``home``.
 
@@ -58,14 +113,14 @@ def home_root_folders(home: Path) -> set[Path]:
     them would be handed the whole folder, so the run falls back to the playground there;
     anything deeper opens in place, exposing only that subfolder.
 
-    When the config is absent (no desktop, a fresh home) there are no known personal
-    folders to name, and only the home directory itself is guarded.
+    When the config is absent (macOS, WSL, a minimal Linux) the folders are not named anywhere
+    but still hold the user's files: their usual names stand in.
     """
     config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
     try:
         lines = (config_home / "user-dirs.dirs").read_text(encoding="utf-8").splitlines()
     except OSError:
-        return set()
+        return {home / name for name in USUAL_USER_DIRS}
 
     folders: set[Path] = set()
     for line in lines:
@@ -154,17 +209,6 @@ class AICommandMixin:
         default=False,
     )
 
-    keep_db = args.String(
-        aliases=["--keep-db"],
-        description="Save the database the agent worked on as a local database when the session ends "
-        "(`--keep-db=NAME`, or '<database>-ai' by default, the database itself when its name already ends "
-        "with '-ai'). A database of that name is replaced. Only when the session is closed normally, and "
-        "the attachments (filestore) are not copied.",
-        default=None,
-        nargs="?",
-        const="",
-    )
-
     headless = args.Flag(
         aliases=["-H", "--headless"],
         description="Run the AI agent in non-interactive (headless) mode.",
@@ -202,6 +246,25 @@ class AICommandMixin:
     dirs = args.List(
         aliases=["-d", "--dirs"],
         description="Comma-separated list of extra directories to include in the sandbox (read-write).",
+        default=[],
+    )
+    clipboard = args.String(
+        aliases=["--clipboard"],
+        description="""An empty folder Odesk relays the images the user pastes through (Linux): odev puts
+        xclip, wl-paste and xsel stand-ins in it that serve only those images, read-only in the sandbox.""",
+        default=None,
+    )
+    net_filter = args.String(
+        aliases=["--net-filter"],
+        description="""The network filter for this run only (Linux): `on` asks before any host outside the allowed
+        ones, `off` gives the sandbox the network unfiltered. Defaults to `ai.net_filter`.""",
+        default=None,
+        choices=["on", "audit", "off"],
+    )
+    ro_dirs = args.List(
+        aliases=["--ro-dirs"],
+        description="""Comma-separated list of extra directories the sandbox reads but cannot change: tools or
+        references a later session runs or trusts.""",
         default=[],
     )
 
@@ -616,13 +679,13 @@ class AICommandMixin:
         odev_home = self.odev.home_path.resolve()
 
         # The agent opens in the directory it was launched from, wherever that is, with
-        # three exceptions that would hand it a whole personal tree rather than one piece
-        # of work: the home directory itself, one of its standard top-level folders
-        # (Documents, Downloads, ...), and odev's own home - which, with the legacy
+        # exceptions that would hand it a whole personal tree rather than one piece of work:
+        # the home directory itself, one of its standard top-level folders (Documents,
+        # Downloads, ...), a system folder or one of keys and settings, and odev's own home - which, with the legacy
         # layout, is the clone of odev itself. There, and whenever --sandbox is passed,
         # the run falls back to a throwaway playground that exposes no personal folder.
         in_odev_home = target_dir == odev_home or odev_home in target_dir.parents
-        is_home_root = target_dir == home or target_dir in home_root_folders(home)
+        is_home_root = target_dir == home or target_dir in home_root_folders(home) or is_sensitive_dir(target_dir, home)
 
         if self.args.sandbox or is_home_root or in_odev_home:
             playground = self.odev.home_path / "playground"
@@ -704,10 +767,11 @@ class AICommandMixin:
         explicit_version = version or self.args.version
         sandbox_dirs = self._get_sandbox_dirs(database, explicit_version)
         extra_dirs = [str(d) for d in self.args.dirs]
+        extra_ro_bind_dirs = [*(extra_ro_bind_dirs or []), *(str(d) for d in getattr(self.args, "ro_dirs", None) or [])]
 
         # The search for the repositories to protect takes seconds: it runs while the secret
         # scan, the questions below and PostgreSQL take their own time.
-        prefetch_git_entries([*sandbox_dirs, *extra_dirs, *writable_infrastructure(self.odev)])
+        prefetch_git_entries([*sandbox_dirs, *extra_dirs])
 
         # The venv is picked from the version the developer named, then from the checkout
         # they are standing in - but only when no database is given, whose own version is
@@ -724,13 +788,23 @@ class AICommandMixin:
             should_clone = self._ensure_database_safety(database)
             if not should_clone:
                 database = None
-        if self.args.keep_db is not None and not database:
-            logger.warning("--keep-db needs a database cloned into the sandbox: nothing will be kept.")
 
-        if not self._ensure_no_secrets(sandbox_dirs, [*extra_dirs, *(extra_ro_bind_dirs or [])]):
+        clipboard = None
+        if getattr(self.args, "clipboard", None):
+            try:
+                clipboard = prepare_clipboard(self.args.clipboard)
+            except (ClipboardFolderError, OSError) as error:
+                logger.warning(f"Pasted images will not reach the agent: {error}")
+
+        if not self._ensure_no_secrets(sandbox_dirs, [*extra_dirs, *extra_ro_bind_dirs]):
             return False
 
         agent = self.get_ai_agent()
+        if getattr(self.args, "net_filter", None):
+            agent.net_filter = self.args.net_filter
+        if clipboard is not None:
+            agent.clipboard = clipboard
+            extra_ro_bind_dirs.append(str(clipboard))
 
         agent.handler.ensure_skills_discoverable()
         ensure_agents_md()
@@ -750,11 +824,10 @@ class AICommandMixin:
             prompt,
             sandbox_dirs=sandbox_dirs,
             extra_bind_dirs=extra_dirs or None,
-            extra_ro_bind_dirs=extra_ro_bind_dirs,
+            extra_ro_bind_dirs=extra_ro_bind_dirs or None,
             mcp_servers=mcp_servers,
             database=database,
             version=str(venv_version) if venv_version else None,
             resume=self.args.resume,
             ephemeral_pg=ephemeral_pg,
-            keep_db=self.args.keep_db if database else None,
         )

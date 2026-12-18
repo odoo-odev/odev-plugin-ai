@@ -57,15 +57,13 @@ def test_bwrap_stops_nested_user_namespaces_where_it_can(
         assert cmd.index("--unshare-user") < cmd.index("--disable-userns")
 
 
-def test_seatbelt_denies_writes_to_the_global_git_config(tmp_path: Path) -> None:
+def test_seatbelt_reads_the_global_git_config_only(tmp_path: Path) -> None:
     home = tmp_path / "home"
     sandbox = SeatbeltSandbox.__new__(SeatbeltSandbox)
-    sandbox._discover_ide_sockets = list
     spec = ExecutionSpec(
         agent_cmd=["claude"],
         final_binds=[],
         agent_dirs=[home / ".claude"],
-        agent_files=[],
         env={},
         secrets=[],
         cwd=str(tmp_path),
@@ -75,14 +73,8 @@ def test_seatbelt_denies_writes_to_the_global_git_config(tmp_path: Path) -> None
         pg_data_dir=tmp_path / "pgdata",
     )
 
-    profile = sandbox._build_profile(
-        spec=spec,
-        host_home=home,
-        chrome_wrapper=tmp_path / "chrome",
-        secrets_file=None,
-        launcher=tmp_path / "launcher.sh",
-    )
+    profile = sandbox._build_profile(spec=spec, host_home=home)
 
     gitconfig = (home / ".gitconfig").resolve()
-    assert f'(deny file-write* (subpath "{gitconfig}"))' in profile
-    assert f'(allow file-write* (subpath "{gitconfig}"))' not in profile
+    assert f'(allow file-read* (subpath "{gitconfig}"))' in profile
+    assert "file-write*" not in "".join(line for line in profile.splitlines() if str(gitconfig) in line)

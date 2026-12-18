@@ -52,16 +52,19 @@ class _Secrets:
         self.password = ""
 
 
-def _agent(secrets: _Secrets) -> SimpleNamespace:
-    return SimpleNamespace(
+def _agent(secrets: _Secrets, use_gh_login: str = "yes") -> SimpleNamespace:
+    agent = SimpleNamespace(
         store=SimpleNamespace(secrets=secrets),
         headless=True,
-        config=SimpleNamespace(ai=SimpleNamespace(offer_github_access="ask")),
+        console=SimpleNamespace(bypass_prompt=False),
+        config=SimpleNamespace(ai=SimpleNamespace(offer_github_access="ask", use_gh_login=use_gh_login)),
         _github_token_rejected=AgentCLI._github_token_rejected,
         _github_token_malformed=AgentCLI._github_token_malformed,
         profile=None,
         _github_scope="api",
     )
+    agent._gh_login_token = lambda: AgentCLI._gh_login_token(agent)
+    return agent
 
 
 def _gh_auth_token(stdout: str):
@@ -204,3 +207,21 @@ def test_the_proxy_stops_when_the_launch_fails_before_the_agent(
     with pytest.raises(KeyboardInterrupt):
         AgentCLI.run(agent, "prompt", [str(tmp_path)])
     assert ended == [net]
+
+
+def test_the_gh_login_is_not_lent_unasked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It usually reaches every repository of the account (audit H6): never lent without a yes."""
+    monkeypatch.setattr(agent_module.subprocess, "run", _gh_auth_token(VALID + "\n"))
+    assert AgentCLI._get_github_token(_agent(_Secrets(""), use_gh_login="ask")) is None
+    assert AgentCLI._get_github_token(_agent(_Secrets(""), use_gh_login="no")) is None
+
+
+@pytest.mark.parametrize(("answer", "expected"), [(True, VALID), (False, None)])
+def test_the_gh_login_is_lent_once_the_user_agreed(monkeypatch: pytest.MonkeyPatch, answer, expected) -> None:
+    monkeypatch.setattr(agent_module.subprocess, "run", _gh_auth_token(VALID + "\n"))
+    agent = _agent(_Secrets(""), use_gh_login="ask")
+    agent.headless = False
+    agent.console.confirm = lambda *a, **k: answer
+
+    assert AgentCLI._gh_login_token(agent) == expected
+    assert agent.config.ai.use_gh_login == ("yes" if answer else "no")

@@ -114,27 +114,38 @@ class BaseAgentHandler:
         self.odev = odev
 
     def get_config_dirs(self):
-        """Return relative paths of config directories for this agent."""
-        return []
+        """Return the agent's config folders, relative to the home.
 
-    def get_persistent_dirs(self):
-        """Return which config directories should be persistent (bind-mounted)."""
+        The sandbox gets a copy of each, made for the session and thrown away with it: the
+        host's own runs what they hold (hooks, plugins, MCP servers, trusted folders) the next
+        time the agent is started outside the sandbox.
+        """
         return []
 
     def get_config_files(self):
-        """Return relative paths of host files that should be bind-mounted."""
+        """Return the agent's config files at the top of the home, copied like its folders."""
         return []
 
-    def get_creds_files(self):
-        """Return names of credential files to copy if not persistent."""
+    def get_session_dirs(self, cwd: str) -> list[str]:
+        """Return where the agent keeps its conversations, relative to the home.
+
+        Bound read-write from the host, so a conversation can be resumed and Odesk lists it.
+        Plain data only: nothing there is run, nor read as settings, by the host's agent.
+
+        :param cwd: The folder the agent is started in, for agents keeping one folder per project.
+        """
+        return []
+
+    def get_login_files(self) -> list[str]:
+        """Return the files holding the agent's login, relative to the home.
+
+        The agent renews its login in its copy: such a file it changed is written back to the
+        host after the session, or the next session would start with a login no longer valid.
+        """
         return []
 
     def get_agent_config_rel_path(self):
         """Return the relative path to the agent's main configuration directory."""
-        return
-
-    def get_global_config_name(self):
-        """Return name of global config file (e.g. .claude.json)."""
         return
 
     def inject_trust(self, target_dir, trusted_paths):

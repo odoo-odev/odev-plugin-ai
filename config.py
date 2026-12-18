@@ -14,6 +14,16 @@ DEFAULT_NET_ALLOW = tuple(
 )
 """Hosts every profile reaches without asking, unless ``ai.net_allow`` says otherwise."""
 
+RETIRED_NET_ALLOW = {
+    "*.googleapis.com": tuple(h for h in DEFAULT_NET_ALLOW if h.endswith(".googleapis.com")),
+    "*.googleusercontent.com": (),
+    "*.github.com": tuple(h for h in DEFAULT_NET_ALLOW if h.endswith(".github.com")),
+    "*.githubusercontent.com": tuple(h for h in DEFAULT_NET_ALLOW if h.endswith(".githubusercontent.com")),
+}
+"""Former defaults, written to every config on its first run, and what replaces them: all of
+Google's APIs let an agent send files out (Cloud Storage, Drive), only Gemini's are needed; all
+of GitHub's hosts too (gists), only those git, gh and the agents read from are."""
+
 
 class AiSection(Section):
     _name = "ai"
@@ -51,6 +61,22 @@ class AiSection(Section):
             raise ValueError(f"'ai.offer_github_access' must be 'ask' or 'never', got {value!r}")
 
         self.set("offer_github_access", value)
+
+    @property
+    def use_gh_login(self) -> str:
+        """Whether the agent may use your own `gh` login when no GitHub token is stored for it.
+
+        That login usually reaches every repository of your account, unlike a token made for
+        the agent. 'ask' asks the next time an agent starts, 'yes' and 'no' keep the answer.
+        """
+        return self.get("use_gh_login", "ask")
+
+    @use_gh_login.setter
+    def use_gh_login(self, value: str):
+        if value not in ("ask", "yes", "no"):
+            raise ValueError(f"'ai.use_gh_login' must be 'ask', 'yes' or 'no', got {value!r}")
+
+        self.set("use_gh_login", value)
 
     @property
     def offer_copilot_saved_login(self) -> str:
@@ -136,9 +162,9 @@ class AiSection(Section):
         `ai.net_allow_<profile>`); any other host is asked about (via Odesk, a tmux popup,
         a desktop notification or `odev ai-net`), and refused when nobody answers.
         In audit mode, every host passes and extra hosts are reported at the end of the session.
-        The GitHub token of the profile stays on the host. Linux only.
+        The GitHub token of the profile stays on the host. On unless set otherwise. Linux only.
         """
-        return self.get("net_filter", "off")
+        return self.get("net_filter", "on")
 
     @net_filter.setter
     def net_filter(self, value: str):
@@ -148,9 +174,32 @@ class AiSection(Section):
         self.set("net_filter", value)
 
     @property
+    def display(self) -> str:
+        """Whether the Linux sandbox reaches the user's display, Wayland or X11 ('on' or 'off').
+
+        Off unless set: a program reaching the display reads and writes the clipboard, sees the
+        screen and types into the user's windows. Browsers run headless without it.
+        """
+        return self.get("display", "off")
+
+    @display.setter
+    def display(self, value: str):
+        if value not in ("on", "off"):
+            raise ValueError(f"'ai.display' must be 'on' or 'off', got {value!r}")
+        self.set("display", value)
+
+    @property
     def net_allow(self) -> str:
         """Hosts every profile reaches without asking, comma-separated (`*.odoo.com` allowed)."""
-        return self.get("net_allow", ",".join(DEFAULT_NET_ALLOW))
+        value = self.get("net_allow", ",".join(DEFAULT_NET_ALLOW))
+        items = [p.strip() for p in value.split(",") if p.strip()]
+        if not any(p in RETIRED_NET_ALLOW for p in items):
+            return value
+        kept = [p for p in items if p not in RETIRED_NET_ALLOW]
+        kept += [h for p in items for h in RETIRED_NET_ALLOW.get(p, ()) if h not in kept]
+        value = ",".join(dict.fromkeys(kept))
+        self.set("net_allow", value)
+        return value
 
     @net_allow.setter
     def net_allow(self, value: str):
@@ -166,7 +215,12 @@ class AiSection(Section):
         return [p.strip() for p in f"{shared},{own}".split(",") if p.strip()]
 
     def add_net_allow(self, host: str, profile: str | None) -> None:
-        """Allow a host for good, for the profile when there is one."""
+        """Allow a host for good, for the profile when there is one.
+
+        One entry: a ``,`` would add several, and whatever follows it would be read as a pattern.
+        """
+        if not host or any(c in host for c in ",*?[] \t\r\n") or not host.isprintable():
+            raise ValueError(f"{host!r} cannot be allowed: one host name or address only")
         key = f"net_allow_{profile}" if profile else "net_allow"
         current = self.get(key, "") if profile else self.net_allow
         if host not in current.split(","):
