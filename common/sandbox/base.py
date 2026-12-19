@@ -5,7 +5,6 @@ warning rendering) and defines the contract that backends must implement.
 """
 
 import contextlib
-import json
 import os
 import shlex
 import shutil
@@ -36,6 +35,7 @@ from odev.common.version import OdooVersion
 
 from odev.plugins.odev_plugin_ai.common.mcp import SERVERS_FILE
 from odev.plugins.odev_plugin_ai.common.sandbox.git_aftercare import aftercare, report
+from odev.plugins.odev_plugin_ai.common.sandbox.login_sync import LoginSync, read_login
 
 
 if TYPE_CHECKING:
@@ -407,9 +407,6 @@ _CONFIG_COPY_SKIP: frozenset[str] = frozenset(
 )
 """Names left out at the top of an agent's config folder when it is copied for a session."""
 
-_MAX_LOGIN_SIZE = 1 << 20
-"""The largest login file written back to the host: one is a few kilobytes of JSON."""
-
 
 def copy_config_tree(source: Path, target: Path) -> None:
     """Copy an agent's config folder for a session, links as links, sockets and the like left out."""
@@ -433,22 +430,9 @@ def copy_config_tree(source: Path, target: Path) -> None:
         logger.debug(f"Some files of {source} were not copied for the session: {e}")
 
 
-def _read_login(path: Path) -> bytes | None:
-    """Return a login file's bytes: a regular file, not a link, small, holding JSON; else None."""
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return None
-    with os.fdopen(fd, "rb") as file:
-        info = os.fstat(file.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_LOGIN_SIZE:
-            return None
-        data = file.read(_MAX_LOGIN_SIZE + 1)
-    try:
-        json.loads(data)
-    except ValueError:
-        return None
-    return data
+def _interrupt(signum: int, _frame: object) -> None:
+    """Turn a signal into an interrupt, which the backends handle as the agent's end."""
+    raise KeyboardInterrupt(f"signal {signum}")
 
 
 PROTECTED_DESK_DIRS_RELATIVE: tuple[str, ...] = (
@@ -590,19 +574,20 @@ class Sandbox(OdevFrameworkMixin, ABC):
     ) -> None:
         """What every backend does once the agent has ended, each step whatever the others did.
 
-        Turn off what runs commands in the git repositories the agent made, save the logins it
-        renewed, keep the files it left in its temporary home, then remove the session's folders.
+        Save the logins it renewed (first: a session killed has little time left), turn off what
+        runs commands in the git repositories the agent made, keep the files it left in its
+        temporary home, then remove the session's folders.
         """
+        try:
+            self._write_back_logins(spec.playground, host_home)
+        except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
+            logger.warning(f"Could not save the renewed login of the agent: {e}")
         self._end_pg(spec)
         try:
             writable = [src for src, _dst, ro, _primary in spec.final_binds if not ro]
             report(aftercare(writable, getattr(self, "_git_protected", set()), walk_git_entries))
         except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
             logger.warning(f"Could not check the git repositories the agent made: {e}")
-        try:
-            self._write_back_logins(spec.playground, host_home)
-        except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
-            logger.warning(f"Could not save the renewed login of the agent: {e}")
         try:
             self._rescue_home_files(spec.playground, home_before)
         except Exception as e:  # noqa: BLE001 - a failed rescue must not keep the cleanup below from running
@@ -982,7 +967,7 @@ class Sandbox(OdevFrameworkMixin, ABC):
             if source.is_file() and not source.is_symlink():
                 with contextlib.suppress(OSError):
                     shutil.copy2(source, playground / rel_file)
-        self._login_copies = {rel: _read_login(playground / rel) for rel in self.handler.get_login_files()}
+        self._login_copies = {rel: read_login(playground / rel) for rel in self.handler.get_login_files()}
 
         trusted_paths = [str(host_home), "/knowledge", str(self.odev.home_path / "worktrees"), "/upgrade"]
         # Plain paths: the former "src:dst" form is gone, and filtering on ":" trusted none of
@@ -995,30 +980,28 @@ class Sandbox(OdevFrameworkMixin, ABC):
             self.handler.inject_trust(target_dir, trusted_paths)
             self.handler.cleanup_junk(target_dir)
 
+    def _follow_logins(self, playground: Path, host_home: Path) -> None:
+        """Keep the agent's login in step with the host's while it runs (see :class:`LoginSync`).
+
+        Called just before the agent starts. A closed terminal sends SIGHUP, which would end odev
+        on the spot: it is turned into an interrupt, so that :meth:`_after_session` still runs.
+        """
+        self._login_sync = LoginSync(playground, host_home, getattr(self, "_login_copies", {}))
+        self._login_sync.start()
+        with contextlib.suppress(ValueError):  # not the main thread: signals are not ours to handle
+            signal.signal(signal.SIGHUP, _interrupt)
+
     def _write_back_logins(self, playground: Path, host_home: Path) -> None:
-        """Save on the host the login files the agent renewed in its copy during the session.
+        """Save on the host the login files the agent renewed in its copy since the last look.
 
         Only a regular file, read without following links, small and holding JSON, and only
-        when it changed during the session: a login renewed meanwhile by another session is
-        not overwritten by an older one.
+        when it changed since it was last in step: a login renewed meanwhile by another
+        session is not overwritten by an older one.
         """
-        root = playground.resolve()
-        for rel, before in getattr(self, "_login_copies", {}).items():
-            copy = playground / rel
-            # A folder on the way the agent replaced by a link would point the host elsewhere.
-            if not copy.resolve().is_relative_to(root):
-                continue
-            after = _read_login(copy)
-            target = host_home / rel
-            if after is None or after == before or target.is_symlink() or not target.parent.is_dir():
-                continue
-            try:
-                fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
-                with os.fdopen(fd, "wb") as out:
-                    out.write(after)
-                os.replace(temporary, target)
-            except OSError as e:
-                logger.warning(f"Could not save the renewed login of the agent to {target}: {e}")
+        sync = getattr(self, "_login_sync", None) or LoginSync(
+            playground, host_home, getattr(self, "_login_copies", {})
+        )
+        sync.stop()
 
     @staticmethod
     def _cleanup_paths(paths: list[Path]) -> None:
