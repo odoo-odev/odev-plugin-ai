@@ -468,6 +468,7 @@ class SeatbeltSandbox(Sandbox):
         keep_artifacts = False
         home_before = self._snapshot_files(spec.playground)
         try:
+            self._follow_logins(spec.playground, host_home)
             bash.run(full_cmd)
         except subprocess.CalledProcessError as error:
             returncode = error.returncode
