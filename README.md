@@ -93,7 +93,7 @@ create user namespaces of its own.
 | `odev ai [<database>] <prompt...>` | Launch an interactive AI CLI agent on an optional local database. Everything after the (optional) database name is taken as the prompt, so `odev ai "fix the failing test in sale"` works as written. |
 | `odev run --ai [<database>]` | Run Odoo and, if the startup/installation fails, hand the logs to the agent to diagnose and fix. On a database with customer data, the agent never sees it, and answering no to the customer-data question runs Odoo without it; before Odoo runs again on your computer with the agent's changes, the files it changed are listed and you are asked (no by default). |
 | `odev test --ai [<database>]` | Run Odoo tests and let the agent fix the failures, following the rules in the `test_skill`. |
-| `odev ai-scan [<paths>...] [--format text\|json]` | Scan folders and files for secrets with gitleaks; see [Secret scan](#secret-scan). |
+| `odev ai-scan [<paths>...] [--format text\|json] [--mode default\|uncommitted]` | Scan folders and files for secrets with gitleaks; see [Secret scan](#secret-scan). |
 | `odev pre-commit --ai [--run]` | Run `pre-commit` checks and let the agent fix the reported issues, then commit the fixes. `--run` runs the checks without the agent. |
 | `odev ai-net [allow\|status]` | Watch and approve network requests from running sandboxes when `ai.net_filter` is `on`; see [Network filter and GitHub tokens](#network-filter-and-github-tokens). |
 | `odev ai-token <set\|status\|check\|remove> <org>` | Store (via stdin), inspect, audit or remove the per-organisation GitHub token held by the host proxy. |
@@ -149,10 +149,26 @@ are never printed, not even masked.
   goes on only after confirmation; a `--headless` run does not start.
 - A folder gitleaks could not scan (timeout, unreadable configuration): the same, it is never taken for a clean one.
 
+In odev's Odoo worktrees and in the Odoo source repositories under `paths.repositories` (`odoo/odoo`,
+`odoo/enterprise`, `odoo/design-themes`, `odoo/upgrade`, `odoo/upgrade-util`, `odoo/industry`, and `paths.upgrade`),
+only the files that differ from the last commit are scanned (changed, new, and ignored ones such as a `.env`): reading
+all of Odoo's source takes gitleaks minutes. `ai.scan_mode` changes this:
+
+| `ai.scan_mode` | Effect |
+| --- | --- |
+| `default` | As above: whole folders, except the Odoo checkouts listed above. |
+| `uncommitted` | Every git checkout is scanned for what differs from its last commit only; folders outside git are still scanned whole. |
+| `off` | No scan before an interactive run, with a warning. A `--headless` run is still scanned. |
+
+```bash
+odev config ai.scan_mode uncommitted
+```
+
 The same scan is available on its own, for a script or a GUI:
 
 ```bash
 odev ai-scan [<paths>...] [--format text|json]   # the current directory by default
+odev ai-scan --mode uncommitted                   # this run only, over ai.scan_mode
 ```
 
 With `--format json`, stdout carries the JSON report and nothing else (logs go to stderr):

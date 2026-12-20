@@ -88,13 +88,13 @@ def test_exit_code(status, findings, failed, code):
 def test_json_format_prints_only_the_report(monkeypatch, capsys, tmp_path):
     report = {"status": "findings", "scanned": [], "findings": [{"rule": "r", "file": "f", "line": 1}], "failed": []}
 
-    def noisy(paths):
+    def noisy(paths, **kwargs):
         print("log line")  # noqa: T201 - odev logs on stdout
         return report
 
     monkeypatch.setattr(ai_scan, "build_report", noisy)
     cmd = AIScanCommand.__new__(AIScanCommand)
-    cmd.args = SimpleNamespace(paths=[str(tmp_path)], format="json")
+    cmd.args = SimpleNamespace(paths=[str(tmp_path)], format="json", mode=None)
 
     with pytest.raises(SystemExit) as exit_info:
         cmd.run()
@@ -187,6 +187,35 @@ def test_trusted_roots_only_narrow_what_is_under_them(monkeypatch, tmp_path, wor
     other.mkdir()
     secret_scan.scan_paths([worktree, other], trusted=[tmp_path / "worktrees"])
     assert sorted(calls) == [("full", str(other)), ("narrow", str(worktree))]
+
+
+def test_uncommitted_git_narrows_every_directory(monkeypatch, tmp_path, worktree):
+    calls = []
+    monkeypatch.setattr(secret_scan, "scan_path", lambda path: calls.append(("full", str(path))) or [])
+    monkeypatch.setattr(secret_scan, "scan_uncommitted", lambda path: calls.append(("narrow", str(path))) or [])
+    other = tmp_path / "project"
+    other.mkdir()
+    secret_scan.scan_paths([worktree, other], uncommitted_git=True)
+    assert sorted(calls) == [("narrow", str(other)), ("narrow", str(worktree))]
+
+
+def test_uncommitted_files_inside_git_subdirectory(worktree):
+    sub = worktree / "odoo" / "addons"
+    files = {f.relative_to(sub).as_posix() for f in secret_scan._uncommitted_files(sub)}
+    assert files == {"new.py"}
+
+
+def test_trusted_scan_roots_include_worktrees_and_odoo_core_repos(tmp_path):
+    odev = SimpleNamespace(
+        worktrees_path=tmp_path / "worktrees",
+        config=SimpleNamespace(
+            paths=SimpleNamespace(repositories=tmp_path / "repos", upgrade=tmp_path / "repos" / "odoo" / "upgrade")
+        ),
+    )
+    roots = secret_scan.trusted_scan_roots(odev)
+    assert tmp_path / "worktrees" in roots
+    assert tmp_path / "repos" / "odoo" / "odoo" in roots
+    assert tmp_path / "repos" / "odoo" / "enterprise" in roots
 
 
 def test_already_scanned_env_skips_redundant_scan(monkeypatch, tmp_path):

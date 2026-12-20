@@ -261,6 +261,24 @@ class AiSection(Section):
     def gh_tip_shown(self, value: str):
         self.set("gh_tip_shown", str(value).lower())
 
+    @property
+    def scan_mode(self) -> str:
+        """How secret scanning handles git repositories: 'default', 'uncommitted', or 'off'.
+
+        - ``default``: full scan everywhere, except Odoo worktrees and core Odoo repositories
+          (where only modified, untracked and ignored files are checked).
+        - ``uncommitted``: in every git repository, check only modified, untracked and ignored
+          files; non-git folders are still scanned in full.
+        - ``off``: skip the pre-launch secret scan (interactive runs only; headless still scans).
+        """
+        return self.get("scan_mode", "default")
+
+    @scan_mode.setter
+    def scan_mode(self, value: str):
+        if value not in ("default", "uncommitted", "off"):
+            raise ValueError(f"'ai.scan_mode' must be 'default', 'uncommitted' or 'off', got {value!r}")
+        self.set("scan_mode", value)
+
 
 class SkillsSection(Section):
     _name = "skills"
