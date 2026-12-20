@@ -88,6 +88,7 @@ def test_a_grant_and_a_refusal_last_a_few_seconds(tmp_path: Path, clock: Clock) 
     assert relay.answer("image") == (b"ok", PNG)
     clock.now += GRANT_SECONDS + 1
     assert relay.answer("image")[0] == b"no"
+    assert relay._granted is None
     assert relay.answer("image")[0] == b"no"  # still refused, not asked
     clock.now += GRANT_SECONDS + 1
     assert relay.answer("image") == (b"ok", PNG)

@@ -37,6 +37,8 @@ GRANT_SECONDS = 5
 READ_TIMEOUT = 5
 #: The largest image served, in bytes.
 MAX_IMAGE = 64 * 1024 * 1024
+#: Maximum concurrent connections handled on the host socket (prevents thread exhaustion).
+MAX_CONCURRENT = 4
 
 #: Asks the user whether the agent may read the image; ``(text, timeout) -> allowed``.
 Asker = Callable[[str, float], bool]
@@ -243,6 +245,7 @@ class ClipboardRelay:
         )
         self._ask, self._has_image, self._read_image, self._clock = ask, has_image, read_image, clock
         self._lock = threading.Lock()
+        self._slots = threading.BoundedSemaphore(MAX_CONCURRENT)
         self._granted: tuple[float, bytes] | None = None
         self._refused_until = 0.0
         self._server: socket.socket | None = None
@@ -253,7 +256,9 @@ class ClipboardRelay:
         bin_dir.mkdir(mode=0o700, exist_ok=True)
         client = self.folder / "client.py"
         client.write_text(_CLIENT % {"timeout": ASK_TIMEOUT + 2 * READ_TIMEOUT + 5})
-        quoted = {"python": shlex.quote(sys.executable), "client": shlex.quote(str(client))}
+        # Prefer the system python3 bound inside bwrap; a host virtualenv may not be mounted there.
+        sandbox_python = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+        quoted = {"python": shlex.quote(sandbox_python), "client": shlex.quote(str(client))}
         for tool in ("xclip", "wl-paste"):
             script = _STAND_IN.format(socket=shlex.quote(str(self.socket_path)), tool=tool, **quoted)
             (bin_dir / tool).write_text(script)
@@ -283,26 +288,35 @@ class ClipboardRelay:
                 conn, _ = server.accept()
             except OSError:
                 return
+            if not self._slots.acquire(blocking=False):
+                with contextlib.suppress(OSError):
+                    conn.close()
+                continue
             threading.Thread(target=self._serve, args=(conn,), daemon=True).start()
 
     def _serve(self, conn: socket.socket) -> None:
-        with conn:
-            try:
-                conn.settimeout(READ_TIMEOUT)
-                request = conn.makefile("rb").readline(1024)
-                want = json.loads(request).get("want") if request else None
-                # One request at a time: one dialog at a time, whatever the agent sends.
-                with self._lock:
-                    status, body = self.answer(want)
-                conn.settimeout(ASK_TIMEOUT)
-                conn.sendall(status + b"\n" + body)
-            except (OSError, ValueError, AttributeError):
-                return
+        try:
+            with conn:
+                try:
+                    conn.settimeout(READ_TIMEOUT)
+                    request = conn.makefile("rb").readline(1024)
+                    want = json.loads(request).get("want") if request else None
+                    # One request at a time: one dialog at a time, whatever the agent sends.
+                    with self._lock:
+                        status, body = self.answer(want)
+                    conn.settimeout(ASK_TIMEOUT)
+                    conn.sendall(status + b"\n" + body)
+                except (OSError, ValueError, AttributeError):
+                    return
+        finally:
+            self._slots.release()
 
     def answer(self, want: object) -> tuple[bytes, bytes]:
         """Return the status (``ok`` or ``no``) and the body answering one request of a stand-in."""
         now = self._clock()
-        granted = self._granted if self._granted and now < self._granted[0] else None
+        if self._granted and now >= self._granted[0]:
+            self._granted = None
+        granted = self._granted
         if want == "types":
             # Said without reading the clipboard: the image request reads it, and asks.
             return b"ok", b"image/png\n"
