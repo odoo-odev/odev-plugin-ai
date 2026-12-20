@@ -221,6 +221,8 @@ class ClaudeHandler(BaseAgentHandler):
             cmd.extend(["--allowedTools", ",".join(allowed_tools)])
             if not self._has_user_permission_mode():
                 cmd.extend(["--permission-mode", DEFAULT_PERMISSION_MODE])
+        if self.settings_file:
+            cmd.extend(["--settings", str(self.settings_file)])
         if model and model != "auto":
             cmd.extend(["--model", model])
         for path in self._guest_paths(all_candidate_paths):
