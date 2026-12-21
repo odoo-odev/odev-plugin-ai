@@ -107,3 +107,21 @@ def test_the_temporary_folder_is_one_the_profile_lets_the_agent_write(tmp_path: 
     assert Path(env["TMPDIR"]).is_dir()
     write = _rules(_profile(tmp_path), "write")
     assert any(Path(env["TMPDIR"]).is_relative_to(w) for w in write)
+
+
+def test_debug_mode_never_traces_the_proxy_password(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("ODEV_AI_SANDBOX_DEBUG", "1")
+    proxy = "http://odev:s3cret@127.0.0.1:3128"
+    env = {"HTTPS_PROXY": proxy, "https_proxy": proxy, "NO_PROXY": "localhost", "HOME": "/x"}
+    plain, secrets = SeatbeltSandbox._split_secret_env(env, [("GH_TOKEN", "t")])
+    assert plain == {"NO_PROXY": "localhost", "HOME": "/x"}
+    assert dict(secrets) == {"GH_TOKEN": "t", "HTTPS_PROXY": proxy, "https_proxy": proxy}
+
+    sandbox = SeatbeltSandbox.__new__(SeatbeltSandbox)
+    tmp_path.joinpath("s").mkdir()
+    secrets_file = sandbox._write_secrets(tmp_path / "s", secrets)
+    launcher = sandbox._write_launcher(tmp_path / "s", secrets_file, plain, str(tmp_path))
+    traced = launcher.read_text().split("{ set +x; }")[0]
+    assert "set -x" in traced
+    assert "s3cret" not in traced
+    assert "s3cret" not in launcher.read_text()

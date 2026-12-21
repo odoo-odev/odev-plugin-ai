@@ -34,6 +34,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from odev.common.console import console
 from odev.common.logging import logging
@@ -168,6 +169,16 @@ def _expand_paths(paths: list[str | Path]) -> list[str]:
         except OSError:
             pass
     return list(dict.fromkeys(expanded))
+
+
+def _url_password(value: str) -> str | None:
+    """The password of ``value`` when it is a URL holding one."""
+    if "://" not in value:
+        return None
+    try:
+        return urlsplit(value).password
+    except ValueError:
+        return None
 
 
 def _check_seatbelt_support() -> tuple[bool, str]:
@@ -391,6 +402,17 @@ class SeatbeltSandbox(Sandbox):
         return launcher
 
     @staticmethod
+    def _split_secret_env(env: dict[str, str], secrets: list[tuple[str, str]]) -> tuple[dict, list]:
+        """Move the variables holding a password (the proxy URL's) from the plain env to the secrets.
+
+        The launcher exports the plain env under ``set -x`` in debug mode, a trace people paste into
+        bug reports; the secrets file is sourced with the trace off.
+        """
+        moved = {k: v for k, v in env.items() if _url_password(v)}
+        plain = {k: v for k, v in env.items() if k not in moved}
+        return plain, [*secrets, *moved.items()]
+
+    @staticmethod
     def _temp_env(spec: ExecutionSpec) -> dict[str, str]:
         """The agent's temporary folder, in the run's scratch folder, which the profile lets it write.
 
@@ -432,7 +454,8 @@ class SeatbeltSandbox(Sandbox):
         self._link_home(spec, host_home)
         self._git_protected = protected_git_dirs(collect_git_protection_binds(spec.final_binds))
 
-        secrets_file = self._write_secrets(spec.sandbox_tmp, spec.secrets)
+        env, secrets = self._split_secret_env(env, spec.secrets)
+        secrets_file = self._write_secrets(spec.sandbox_tmp, secrets)
         launcher = self._write_launcher(spec.sandbox_tmp, secrets_file, env, spec.cwd)
         profile = self._build_profile(spec, host_home)
         profile_path = spec.sandbox_tmp / "profile.sb"
