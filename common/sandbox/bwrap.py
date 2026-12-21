@@ -387,6 +387,9 @@ class BwrapSandbox(Sandbox):
             if d.is_dir():
                 ensure_dst(d)
                 cmd.extend(["--ro-bind", str(d), str(d)])
+            elif d.is_file():  # Claude's --settings file
+                ensure_dst(d, is_dir=False)
+                cmd.extend(["--ro-bind", str(d), str(d)])
         for d in spec.agent_dirs:
             ensure_dst(d)
             cmd.extend(["--bind-try", str(d), str(d)])

@@ -16,6 +16,7 @@ SAVED_LOGIN_SETTING = "storeTokenPlaintext"
 
 
 class CopilotHandler(BaseAgentHandler):
+    structured_protocol = "acp"
     instructions_file = ".copilot/copilot-instructions.md"
     # Copilot CLI prefers GH_TOKEN over its own login, and neither the fine-grained token nor the
     # proxy's placeholder can sign it in. `gh` gets the placeholder from a config of its own (see
@@ -112,9 +113,13 @@ class CopilotHandler(BaseAgentHandler):
 
     def get_command(self, prompt, resume, all_candidate_paths, model, headless, yolo, mcp_server_names=()):  # noqa: PLR0913 - signature set by BaseAgentHandler
         cmd = ["copilot"]
-        if prompt:
+        if self.structured:
+            # The app opens (or loads) the session and sends the prompts over ACP; the rules
+            # below still decide what runs without asking, the rest is asked to the app.
+            cmd.append("--acp")
+        elif prompt:
             cmd.extend(["-p" if headless else "-i", prompt])
-        if resume:
+        if resume and not self.structured:
             cmd.append(f"--resume={resume}")
         if yolo:
             cmd.append("--yolo")

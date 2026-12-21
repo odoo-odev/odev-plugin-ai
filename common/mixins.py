@@ -9,10 +9,12 @@ if TYPE_CHECKING:
     from odev.common.console import Console
     from odev.common.odev import Odev
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -202,6 +204,13 @@ class AICommandMixin:
         description="The specific model to use for the chosen AI agent.",
         default=None,
     )
+    settings = args.String(
+        aliases=["--settings"],
+        description="Claude only: a Claude Code settings file for the session (`claude --settings`), e.g. to "
+        "use another inference server through its `env`. Defaults to the `ai.claude_settings` config value; "
+        "`--settings=` starts without one.",
+        default=None,
+    )
     yolo = args.Flag(
         aliases=["-y", "--yolo"],
         description="Automatically accept all AI commands (YOLO mode).",
@@ -211,6 +220,13 @@ class AICommandMixin:
     headless = args.Flag(
         aliases=["-H", "--headless"],
         description="Run the AI agent in non-interactive (headless) mode.",
+        default=False,
+    )
+
+    structured = args.Flag(
+        aliases=["--structured"],
+        description="Talk to the agent in JSON lines on stdin/stdout instead of a terminal, for an app "
+        "showing the conversation (Claude, Antigravity, Copilot and OpenCode). odev's own messages go to stderr.",
         default=False,
     )
 
@@ -400,6 +416,11 @@ class AICommandMixin:
 
         if self.args.headless:
             self.console.bypass_prompt = True
+        if self.args.structured:
+            # stdout carries the agent's JSON stream: odev's own output must not mix into it, and
+            # the app in front answers the questions odev would ask in a terminal.
+            self.console.file = sys.stderr
+            self.console.bypass_prompt = True
 
         final_cli = self._resolve_cli()
         self._ensure_cli_installed(final_cli)
@@ -412,9 +433,33 @@ class AICommandMixin:
             headless=self.args.headless,
             edit=self.args.edit,
             profile=self.args.profile or os.environ.get("ODESK_PROFILE") or None,
+            settings=self._resolve_settings(final_cli),
         )
+        if self.args.structured:
+            if not agent.handler.structured_protocol:
+                raise self.error(f"--structured is not available with {final_cli}.")
+            agent.handler.structured = True
         self._auto_update_cli(agent, final_cli)
         return agent
+
+    def _resolve_settings(self, final_cli: str) -> Path | None:
+        """The Claude settings file of the run: ``--settings``, else ``ai.claude_settings``, else none."""
+        explicit = self.args.settings is not None
+        value = self.args.settings if explicit else self.config.ai.claude_settings
+        if not value:
+            return None
+        if final_cli != "claude":
+            if explicit:
+                raise self.error(f"--settings is for Claude only, not '{final_cli}'.")
+            return None
+        path = Path(value).expanduser().resolve()
+        try:
+            settings = json.loads(path.read_text())
+        except (OSError, ValueError) as error:
+            raise self.error(f"Cannot read the Claude settings file {path}: {error}") from error
+        if not isinstance(settings, dict):
+            raise self.error(f"The Claude settings file {path} is not a JSON object.")
+        return path
 
     def _auto_update_cli(self, agent: AgentCLI, cli: str) -> None:
         """Update the agent CLI on the host before it runs sandboxed, when due.

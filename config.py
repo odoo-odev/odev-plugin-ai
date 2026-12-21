@@ -38,6 +38,19 @@ class AiSection(Section):
         self.set("cli", value)
 
     @property
+    def claude_settings(self) -> str:
+        """A Claude Code settings file passed to every Claude session (``claude --settings``), or ''.
+
+        Typically the ``env`` of another inference server (``ANTHROPIC_BASE_URL``,
+        ``ANTHROPIC_AUTH_TOKEN``, ``ANTHROPIC_MODEL``...). ``--settings`` on the command line wins.
+        """
+        return self.get("claude_settings", "")
+
+    @claude_settings.setter
+    def claude_settings(self, value: str):
+        self.set("claude_settings", value)
+
+    @property
     def favorite_cli(self) -> str:
         """The default AI CLI agent to use."""
         return self.get("favorite_cli", self.cli or "claude")
@@ -274,6 +287,24 @@ class SkillsSection(Section):
     @branch.setter
     def branch(self, value: str):
         self.set("branch", value.strip())
+
+    @property
+    def branches(self) -> dict[str, str]:
+        """Branch of each extra skills repository to install skills from, as ``organization/name:branch``.
+
+        A repository not listed here uses its default branch; the built-in one uses ``skills.branch``.
+
+            odev config skills.branches odoo-ps/bs-ai-skills:my-feature-branch,my-org/skills:beta
+        """
+        pairs = (item.split(":", 1) for item in self.get("branches", "").split(",") if ":" in item)
+        return {repo.strip(): branch.strip() for repo, branch in pairs if repo.strip() and branch.strip()}
+
+    @branches.setter
+    def branches(self, value: dict[str, str] | str):
+        if isinstance(value, str):
+            self.set("branches", value.strip())
+        else:
+            self.set("branches", ",".join(f"{repo}:{branch}" for repo, branch in value.items()))
 
     @property
     def repositories(self) -> list[str]:

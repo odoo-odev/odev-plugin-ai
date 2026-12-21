@@ -40,7 +40,21 @@ DEFAULT_PERMISSION_MODE = "acceptEdits"
 """The mode of a session started without -y when the user's Claude settings name none."""
 
 
+STRUCTURED_FLAGS = (
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--include-partial-messages",
+    "--permission-prompt-tool",
+    "stdio",
+)
+
+
 class ClaudeHandler(BaseAgentHandler):
+    structured_protocol = "claude"
     system_prompt_flag = "--append-system-prompt"
     instructions_file = ".claude/CLAUDE.md"
     # The folders the user opened next to the main one come in through --add-dir, whose
@@ -191,6 +205,11 @@ class ClaudeHandler(BaseAgentHandler):
         # The real binary by its absolute path: the sandbox PATH has ~/.local/bin ahead
         # of /usr/bin, where installers may have put a `claude` wrapper running odev.
         cmd = [which_agent("claude") or "claude"]
+        if self.structured:
+            # The app in front sends the messages and answers the permission requests on stdin
+            # (see --structured): the first prompt comes that way too.
+            cmd.extend(STRUCTURED_FLAGS)
+            prompt = None
         if prompt:
             if headless:
                 cmd.extend(["-p", prompt])
@@ -211,6 +230,8 @@ class ClaudeHandler(BaseAgentHandler):
             cmd.extend(["--allowedTools", ",".join(allowed_tools)])
             if not self._has_user_permission_mode():
                 cmd.extend(["--permission-mode", DEFAULT_PERMISSION_MODE])
+        if self.settings_file:
+            cmd.extend(["--settings", str(self.settings_file)])
         if model and model != "auto":
             cmd.extend(["--model", model])
         for path in self._guest_paths(all_candidate_paths):
