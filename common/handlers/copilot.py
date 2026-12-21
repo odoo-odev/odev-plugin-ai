@@ -124,16 +124,17 @@ class CopilotHandler(BaseAgentHandler):
         if yolo:
             cmd.append("--yolo")
         else:
-            cmd.extend(
-                [
-                    "--allow-tool=read",
-                    "--allow-tool=write",
-                    "--allow-tool=shell(rtk:*)",
-                    "--allow-tool=shell(odev:*)",
-                    "--allow-tool=shell(git:*)",
-                    "--allow-tool=shell(pre-commit:*)",
-                ]
-            )
+            cmd.extend(["--allow-tool=read", "--allow-tool=write"])
+            # With content written by others in the prompt, no command runs unasked (see ClaudeHandler).
+            if not self.untrusted_prompt:
+                cmd.extend(
+                    [
+                        "--allow-tool=shell(rtk:*)",
+                        "--allow-tool=shell(odev:*)",
+                        "--allow-tool=shell(git:*)",
+                        "--allow-tool=shell(pre-commit:*)",
+                    ]
+                )
         if model and model != "auto":
             cmd.extend(["-m", model])
         for path in self._guest_paths(all_candidate_paths):

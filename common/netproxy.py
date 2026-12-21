@@ -63,32 +63,6 @@ GITHUB_HOSTS = ("github.com", "api.github.com", "uploads.github.com")
 """Hosts whose TLS the proxy opens: to put the profile's GitHub token on the requests, and to see
 to which owner a request writes, whatever token it carries (see `github_request_writes`)."""
 
-_GRAPHQL_MUTATION = re.compile(r"\bmutation\b")
-
-
-def github_request_writes(method: str, host: str, target: str, body: bytes | None) -> bool:
-    """Whether a GitHub request changes something (a push, an issue, a gist…), rather than reads.
-
-    A write to an owner the user did not choose is a way out for data: a repository, an issue
-    or a gist of the attacker's, with a token of the attacker's that came in the prompt. A
-    GraphQL request whose body was not read (too big) counts as a write.
-    """
-    if method.upper() in ("GET", "HEAD", "OPTIONS"):
-        return False
-    path = target.split("?", 1)[0]
-    if host == "github.com" and path.endswith("/git-upload-pack"):
-        return False  # a fetch, sent as a POST
-    if host == "api.github.com" and path == "/graphql":
-        if body is None:
-            return True
-        try:
-            query = json.loads(body).get("query", "")
-        except (ValueError, UnicodeDecodeError, AttributeError):
-            return True
-        return not isinstance(query, str) or bool(_GRAPHQL_MUTATION.search(query))
-    return True
-
-
 _GITHUB_REMOTE_RE = re.compile(r"github\.com[:/]([^/\s]+)/[^/\s]+", re.IGNORECASE)
 _GITHUB_RESERVED_PATHS = frozenset(
     {
@@ -347,6 +321,51 @@ def github_mutation_owner(
             return None
         owners |= found
     return owners.pop() if len(owners) == 1 else None
+
+
+GITHUB_READ_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+"""Methods that only read, on every GitHub host."""
+
+_GIT_READ_POST = re.compile(r"^/[^/]+/[^/]+/(?:git-upload-pack|info/lfs/objects/batch)$")
+"""What git and git-lfs post to github.com to fetch: a read, despite the method."""
+
+_GITHUB_LOGIN = ("/login/device/", "/login/oauth/")
+"""Where an agent that signs in with its own GitHub account (Copilot) posts: no write to any repository."""
+
+_GRAPHQL_MUTATION = re.compile(r"(?:^|[\s{}])mutation\b")
+"""A mutation anywhere in a GraphQL document: over-cautious on purpose, a false alarm only refuses a read."""
+
+
+def _graphql_mutates(body: bytes | None) -> bool:
+    """Whether a GraphQL body may write: a mutation, or anything that cannot be read as plain queries."""
+    if not body:
+        return True
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return True
+    operations = data if isinstance(data, list) else [data]
+    for operation in operations:
+        query = operation.get("query") if isinstance(operation, dict) else None
+        if not isinstance(query, str) or _GRAPHQL_MUTATION.search(query):
+            return True
+    return False
+
+
+def github_request_writes(method: str, host: str, target: str, body: bytes | None) -> bool:
+    """Whether a GitHub request may change something there: a push, a pull request, a comment...
+
+    Reads are the safe methods, git's fetch, and GraphQL queries; everything else counts as a
+    write, a request this cannot tell apart included. ``body`` is the GraphQL body, when read.
+    """
+    path = target.partition("?")[0]
+    if host == "github.com" and (path.endswith("/git-receive-pack") or "service=git-receive-pack" in target):
+        return True
+    if method in GITHUB_READ_METHODS:
+        return False
+    if host == "api.github.com" and path == "/graphql":
+        return _graphql_mutates(body)
+    return not (host == "github.com" and (_GIT_READ_POST.match(path) or path.startswith(_GITHUB_LOGIN)))
 
 
 def _read_graphql_body(reader: _Reader, fields: dict[str, str]) -> bytes | None:
@@ -866,6 +885,25 @@ def _refuse(sock: socket.socket, host: str, why: str) -> None:
     with contextlib.suppress(OSError):
         sock.sendall(head + body)
     sock.close()
+
+
+def _refuse_github_write(sock: ssl.SSLSocket, request_line: str) -> None:
+    """Answer a GitHub write of a read-only session, with a reason the agent can read and repeat."""
+    body = (
+        f"odev refused this GitHub request ({request_line.rsplit(' ', 1)[0]}): this session only reads GitHub.\n"
+        "It started from content pasted from a web page, which could steer the agent into acting there. "
+        "Pushing, opening a pull request or commenting is left to the user: tell them what to do instead.\n"
+    ).encode()
+    head = (
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n"
+        f"X-Odev-Blocked: github-write\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n"
+    ).encode()
+    with contextlib.suppress(OSError, ValueError):
+        sock.sendall(head + body)
+        sock.settimeout(1)
+        sock.unwrap()
+    with contextlib.suppress(OSError):
+        sock.close()
 
 
 # --- policy ------------------------------------------------------------------
@@ -1628,6 +1666,7 @@ class NetSession:
         on_remove_always: Callable[[str], None] | None = None,
         github_token_for_org: Callable[[str | None], str | None] | None = None,
         github_home_org: str | None = None,
+        github_read_only: bool = False,
         audit: bool = False,
         interactive: bool = True,
         prompter: Prompter | None = None,
@@ -1642,6 +1681,8 @@ class NetSession:
         self.github_token_for_org = github_token_for_org
         # The organisation of the folder: its token goes along without asking.
         self.github_home_org = github_home_org.lower() if github_home_org else None
+        # No write to GitHub, whoever's token: the run started from content written by others.
+        self.github_read_only = github_read_only
         # The organisation of the latest GitHub request that named one, once allowed: a request
         # that names none (`gh`'s GraphQL mutations, `/user`) most likely follows it.
         self.last_github_org: str | None = None
@@ -2164,6 +2205,26 @@ class NetSession:
             tls.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             tls.close()
 
+    def _refused_read_only(
+        self, tls: ssl.SSLSocket, host: str, target: str, body: bytes | None, request_line: str
+    ) -> bool:
+        """Refuse a write of a read-only session (started from content written by others); whether it was."""
+        if not (self.github_read_only and github_request_writes(request_line.split(" ", 1)[0], host, target, body)):
+            return False
+        self._log(f"github {host} write refused (read-only session) {request_line.rsplit(' ', 1)[0]}")
+        self._record_event("readonly", host, 443, "github write refused")
+        _refuse_github_write(tls, request_line)
+        return True
+
+    def _route_github(
+        self, host: str, parts: list[str], target: str, authorization: str | None, body: bytes | None
+    ) -> tuple[str | None, str | None, bool]:
+        """The owner a GitHub request goes to, the token it carries, and whether it is let through."""
+        org, allowed = (None, False) if github_path_is_ambiguous(target) else self._request_org(host, target, body)
+        if not allowed:
+            return org, None, False
+        return self._github_sender(host, parts, authorization, body, org)
+
     def _github(self, client: socket.socket, host: str) -> None:
         """Open the client's TLS, swap the placeholder of its request for the org/profile token, send it to GitHub."""
         assert self.ca  # noqa: S101 - only called with it
@@ -2189,11 +2250,9 @@ class NetSession:
                 tls.close()
                 return
         target = parts[1] if len(parts) >= 2 else ""  # noqa: PLR2004
-        org, allowed = (None, False) if github_path_is_ambiguous(target) else self._request_org(host, target, body)
-        if not allowed:
-            self._refuse_github(tls, host, org, request_line)
+        if self._refused_read_only(tls, host, target, body, request_line):
             return
-        org, token, allowed = self._github_sender(host, parts, fields.get("authorization"), body, org)
+        org, token, allowed = self._route_github(host, parts, target, fields.get("authorization"), body)
         if not allowed:
             self._refuse_github(tls, host, org, request_line)
             return

@@ -2,6 +2,7 @@
 
 import os
 import re
+from pathlib import Path
 
 from odev.common import args
 from odev.common.commands import DatabaseCommand
@@ -11,8 +12,10 @@ from odev.plugins.odev_plugin_ai.common.mixins import AICommandMixin
 from odev.plugins.odev_plugin_ai.common.paste import (
     PasteError,
     clipboard_is_odoo_copy,
+    drop_pasted_task,
+    pasted_task_note,
     read_clipboard_source_url,
-    read_pasted_prompt,
+    save_pasted_task,
     source_note,
     task_id_of_url,
 )
@@ -102,6 +105,25 @@ class AICommand(DatabaseCommand, AICommandMixin):
                 return
         self.console.input("Copy what you want to send, then press Enter to read it from the clipboard...")
 
+    def _check_unattended_paste(self) -> None:
+        """Refuse a pasted task with nobody to approve what the agent runs, or have the user confirm it.
+
+        A pasted task is written by others and could steer the agent; the commands it runs are what
+        the user approves one by one. ``--headless`` approves them all and has nobody to ask: it is
+        refused. ``-y`` approves them all too, which the user, at the keyboard, confirms first.
+        """
+        if self.args.headless:
+            raise self.error(
+                "--paste cannot run with --headless: a pasted task is written by others and could steer the "
+                "agent, and with --headless every command it runs is approved with nobody to see it."
+            )
+        if self.args.yolo and not self.console.confirm(
+            "-y approves every command the agent runs, and the pasted task, written by others (the client, "
+            "an e-mail), could steer it. Approve them all anyway?",
+            default=False,
+        ):
+            raise self.error("Run again without -y: the agent will ask before each command.")
+
     def run(self) -> None:
         # If database was provided but doesn't exist, we assume it's the start of the prompt
         # This allows 'odev ai "some prompt"' to work even though argparse puts "some prompt" in 'database'
@@ -126,20 +148,22 @@ class AICommand(DatabaseCommand, AICommandMixin):
                     "latest session, and put the prompt before it."
                 )
 
-        # Appended after the typed prompt, which reads as instructions on top of the
-        # pasted content: a developer pastes a task description and types how to treat it.
+        # The pasted task is saved to a file the agent reads, not put in the prompt: written by
+        # others, it is material to work on, and the prompt holds only the user's own words.
+        pasted: Path | None = None
         if self.args.paste:
+            self._check_unattended_paste()
             self._wait_for_copy()
             try:
-                pasted = read_pasted_prompt()
+                pasted = save_pasted_task()
             except PasteError as error:
                 raise self.error(str(error)) from error
-            prompt_parts.append(pasted)
             # The page it was copied on: kept for a command that takes more from it (the
             # Ps-Tools task an analysis is delivered to), and told to the agent below.
             self.pasted_source_url = read_clipboard_source_url()
 
-        prompt = " ".join(prompt_parts)
+        # After the typed words, which read as how to treat the task: the note naming its file.
+        prompt = "\n\n".join(part for part in (" ".join(prompt_parts), pasted and pasted_task_note(pasted)) if part)
 
         # Last, after the task: its id and link, for the agent to put in a branch, a
         # commit or a pull request rather than ask for what was just copied.
@@ -151,7 +175,13 @@ class AICommand(DatabaseCommand, AICommandMixin):
         if self.prompt_preamble:
             prompt = f"{self.prompt_preamble}\n\n{prompt}".strip()
 
-        self.run_ai_agent(
-            prompt=prompt,
-            database=database_name,
-        )
+        try:
+            self.run_ai_agent(
+                prompt=prompt,
+                database=database_name,
+                # Read-only: the agent reads the task, and cannot rewrite what it was asked.
+                extra_ro_bind_dirs=[str(pasted.parent)] if pasted else None,
+            )
+        finally:
+            if pasted:
+                drop_pasted_task(pasted)

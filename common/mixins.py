@@ -159,6 +159,22 @@ holds whether the agent is scaffolding a module, fixing a test or reading the co
 """
 
 
+STRUCTURED_PROMPT_TYPE = "odev_prompt"
+"""The type of the JSON line handing the app the prompt odev made, with ``--structured``."""
+
+
+def write_structured_prompt(prompt: str, stream=None) -> None:
+    """Write the prompt odev made to stdout as one JSON line, before the agent's own lines.
+
+    With ``--structured`` the agent takes its messages from the app in front, not from its
+    command line: a prompt odev composed (a command's preamble, the note naming a pasted task's
+    file) would be lost. The app reads this line first and sends the prompt as the first message.
+    """
+    stream = stream or sys.stdout
+    stream.write(json.dumps({"type": STRUCTURED_PROMPT_TYPE, "text": prompt}) + "\n")
+    stream.flush()
+
+
 class AICommandMixin:
     """Mixin for commands that use AI agents.
 
@@ -434,6 +450,9 @@ class AICommandMixin:
             edit=self.args.edit,
             profile=self.args.profile or os.environ.get("ODESK_PROFILE") or None,
             settings=self._resolve_settings(final_cli),
+            # A pasted task is written by others (a client, an e-mail): no GitHub write, no command unasked.
+            untrusted_prompt=bool(getattr(self.args, "paste", False)),
+            plan_first=bool(getattr(self.args, "plan", False)),
         )
         if self.args.structured:
             if not agent.handler.structured_protocol:
@@ -847,6 +866,10 @@ class AICommandMixin:
         # A skills repository cloned just now holds a .git the search, started before, may have missed.
         repos = [SKILLS_REPO, *extra_skill_repositories(self.config)]
         forget_git_entries(skills_clone_path(self.odev, repo) for repo in repos)
+
+        if agent.handler.structured and prompt:
+            # The agent drops the prompt (the app sends the messages): the app is handed it, first.
+            write_structured_prompt(prompt)
 
         return agent.run(
             prompt,
