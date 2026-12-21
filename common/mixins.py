@@ -79,6 +79,10 @@ SYSTEM_DIRS = frozenset(
         "/lib",
         "/opt",
         "/private",
+        # macOS: /etc, /tmp and /var are links to these, and the folder is compared resolved.
+        "/private/etc",
+        "/private/tmp",
+        "/private/var",
         "/root",
         "/sbin",
         "/srv",

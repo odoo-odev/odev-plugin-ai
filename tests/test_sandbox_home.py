@@ -16,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 
 from odev.plugins.odev_plugin_ai.common.agent import AgentCLI
-from odev.plugins.odev_plugin_ai.common.mixins import AICommandMixin
+from odev.plugins.odev_plugin_ai.common.mixins import AICommandMixin, is_sensitive_dir
 from odev.plugins.odev_plugin_ai.common.sandbox.base import Sandbox
 
 
@@ -85,6 +85,12 @@ def test_system_and_secret_folders_use_playground(home: Path) -> None:
     assert _sandbox_dirs(home, Path("/etc")) == playground
     assert _sandbox_dirs(home, home / ".ssh" / "keys") == playground
     assert _sandbox_dirs(home, home / ".config") == playground
+
+
+@pytest.mark.parametrize("folder", ["/private/etc", "/private/tmp", "/private/var"])
+def test_macos_system_folders_are_recognised_resolved(home: Path, folder: str) -> None:
+    # On macOS, /etc, /tmp and /var resolve to these: compared resolved, they must still count.
+    assert is_sensitive_dir(Path(folder), home)
 
 
 def test_plain_folder_inside_a_root_folder_is_used(home: Path) -> None:
