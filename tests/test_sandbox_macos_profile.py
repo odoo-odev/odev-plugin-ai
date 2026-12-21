@@ -97,3 +97,13 @@ def test_the_agents_folders_are_linked_into_the_temporary_home(tmp_path: Path) -
     assert (spec.playground / ".nvm").resolve() == home / ".nvm"
     assert not (spec.playground / ".agents").is_symlink()
     assert not (spec.playground / ".cache").exists()
+
+
+def test_the_temporary_folder_is_one_the_profile_lets_the_agent_write(tmp_path: Path) -> None:
+    spec = _spec(tmp_path)
+    spec.sandbox_tmp.mkdir()
+    env = SeatbeltSandbox._temp_env(spec)
+    assert env["TMPDIR"] == env["CLAUDE_CODE_TMPDIR"] == str(spec.sandbox_tmp / "tmp")
+    assert Path(env["TMPDIR"]).is_dir()
+    write = _rules(_profile(tmp_path), "write")
+    assert any(Path(env["TMPDIR"]).is_relative_to(w) for w in write)

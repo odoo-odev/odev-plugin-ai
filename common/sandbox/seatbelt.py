@@ -390,6 +390,18 @@ class SeatbeltSandbox(Sandbox):
         launcher.chmod(0o700)
         return launcher
 
+    @staticmethod
+    def _temp_env(spec: ExecutionSpec) -> dict[str, str]:
+        """The agent's temporary folder, in the run's scratch folder, which the profile lets it write.
+
+        The profile does not open ``/tmp``: without these, tools fall back to it and fail (Claude
+        Code: ``/tmp/claude-<uid>``). A subfolder, not the scratch folder itself, which also holds
+        the launcher, the profile and the secrets file.
+        """
+        tmp = spec.sandbox_tmp / "tmp"
+        tmp.mkdir(mode=0o700, exist_ok=True)
+        return {"TMPDIR": str(tmp), "CLAUDE_CODE_TMPDIR": str(tmp)}
+
     # --- main entry ----------------------------------------------------------
 
     def execute(self, spec: ExecutionSpec) -> bool:  # noqa: PLR0915 - sequential profile assembly, splitting it would obscure the isolation logic
@@ -407,6 +419,7 @@ class SeatbeltSandbox(Sandbox):
 
         # The temporary home, as on Linux: the configuration copied there, the rest linked.
         env["HOME"] = str(spec.playground)
+        env.update(self._temp_env(spec))
         self._prepare_odev_config(spec.playground, host_home)
         self._prepare_agent_config(
             spec.playground,
