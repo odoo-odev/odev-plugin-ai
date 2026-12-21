@@ -732,6 +732,34 @@ def test_a_client_that_stops_reading_is_dropped_without_blocking_the_others(
         shutil.rmtree(path.parent, ignore_errors=True)
 
 
+def test_a_client_that_stops_reading_is_dropped_where_msg_dontwait_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MacOS ignores MSG_DONTWAIT on a blocking Unix socket: a send must still give up."""
+    monkeypatch.setattr(netproxy, "SEND_TIMEOUT", 0.2)
+    monkeypatch.setattr(netproxy.socket, "MSG_DONTWAIT", 0)
+    path = Path(tempfile.mkdtemp(prefix="odev-t-", dir="/tmp")) / "approve.sock"
+    hub = netproxy.ApprovalHub(path, hello=dict)
+    stuck = socket.socket(socket.AF_UNIX)
+    try:
+        stuck.connect(str(path))
+        deadline = time.monotonic() + 5
+        while not hub.clients and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        sender = threading.Thread(
+            target=lambda: [hub.notify({"type": "event", "host": "x" * 65536}) for _ in range(50)], daemon=True
+        )
+        sender.start()
+        sender.join(5)
+        assert not sender.is_alive()
+        assert hub.clients == []
+    finally:
+        stuck.close()
+        hub.close()
+        shutil.rmtree(path.parent, ignore_errors=True)
+
+
 def test_ports_are_published_and_none_after_stop(tmp_path: Path) -> None:
     probe = socket.create_server(("127.0.0.1", 0))
     port = probe.getsockname()[1]

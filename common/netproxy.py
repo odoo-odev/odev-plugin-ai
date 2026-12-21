@@ -39,6 +39,7 @@ import shutil
 import socket
 import ssl
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -408,6 +409,9 @@ MAX_HISTORY = 200
 
 SEND_TIMEOUT = 2.0
 """How long an approval client has to read a message before it is dropped."""
+
+SEND_BLOCK = 0.2
+"""The longest one send to an approval client blocks, where ``MSG_DONTWAIT`` is ignored (macOS)."""
 
 SYSTEM_CA_BUNDLES = (
     "/etc/pki/tls/certs/ca-bundle.crt",  # Fedora, RHEL
@@ -1052,6 +1056,7 @@ class ApprovalHub:
 
     def _serve(self, client: socket.socket) -> None:
         try:
+            _bound_sends(client, SEND_BLOCK)
             self._welcome(client)
         except Exception:  # noqa: BLE001 - one client failing must not stop the others from connecting
             with contextlib.suppress(OSError):
@@ -1493,6 +1498,17 @@ def _github_request_authorization(host: str, sent: str | None, token: str | None
     if _carries_placeholder(sent):
         return _github_authorization(host, token) if token else None
     return sent
+
+
+def _bound_sends(sock: socket.socket, seconds: float) -> None:
+    """Make a send on ``sock`` give up after ``seconds``, leaving its reads blocking.
+
+    macOS ignores ``MSG_DONTWAIT`` on a blocking Unix socket: a send to a client that stopped
+    reading would block, holding the lock every other message waits for. ``O_NONBLOCK`` is not an
+    option: it is the descriptor's, and another thread reads the same socket blocking.
+    """
+    whole = int(seconds)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", whole, int((seconds - whole) * 1e6)))
 
 
 def _send_within(sock: socket.socket, data: bytes, timeout: float) -> bool:
