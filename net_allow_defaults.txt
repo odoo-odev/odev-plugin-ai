@@ -8,6 +8,8 @@ claude.com
 *.claude.com
 # Claude Code's error logs: the conversation itself already goes to Anthropic.
 http-intake.logs.us5.datadoghq.com
+# odev's own command telemetry (Odoo-controlled endpoint): avoids prompts when the agent runs odev.
+odev-telemetry.odoo.com
 # GitHub: the hosts git, gh and the agents read from, not all of them (gist.github.com would take
 # files out). Its TLS is opened by the proxy, which asks before a write to another owner.
 github.com

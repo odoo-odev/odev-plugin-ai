@@ -157,17 +157,69 @@ def _skipped(name: str) -> bool:
     return any(re.fullmatch(pattern, name) for pattern in SKIPPED_DIRS)
 
 
-def _git_uncommitted(repository: Path) -> Iterator[Path]:
+ODOO_CORE_REPOS = (
+    "odoo/odoo",
+    "odoo/enterprise",
+    "odoo/design-themes",
+    "odoo/upgrade",
+    "odoo/upgrade-util",
+    "odoo/industry",
+)
+"""Odoo source repositories whose committed tree holds public/shared source, not user secrets."""
+
+
+def trusted_scan_roots(odev: object) -> list[Path]:
+    """Return the directories whose git checkouts only need uncommitted and ignored files scanned.
+
+    Covers odev's Odoo worktrees and the core Odoo repositories (``odoo``, ``enterprise``…), so
+    working directly in them finishes in under a second instead of minutes while still catching
+    ``.env`` files, local keys and uncommitted edits.
+    """
+    roots: list[Path] = []
+    if worktrees := getattr(odev, "worktrees_path", None):
+        roots.append(Path(worktrees))
+    paths = getattr(getattr(odev, "config", None), "paths", None)
+    if repos := getattr(paths, "repositories", None):
+        repo_root = Path(repos)
+        roots.extend(repo_root / name for name in ODOO_CORE_REPOS)
+    if upgrade := getattr(paths, "upgrade", None):
+        roots.append(Path(upgrade))
+    return roots
+
+
+def _git_root(directory: Path) -> Path | None:
+    """Return the enclosing git checkout root if ``directory`` is at or inside one, else None."""
+    current = directory.resolve()
+    for candidate in (current, *current.parents):
+        if (candidate / ".git").exists():
+            return candidate
+    return None
+
+
+def _git_uncommitted(repository: Path, scope: Path | None = None) -> Iterator[Path]:
     """Yield the files of a git checkout that differ from its last commit: changed, new or ignored.
 
     Ignored files are kept on purpose: a ``.env`` or a key file is precisely what a ``.gitignore``
-    keeps out of the repository, and what this scan is for.
+    keeps out of the repository, and what this scan is for. When ``scope`` is a subdirectory of
+    ``repository``, only files under it are yielded.
     """
-    command = ["git", "-C", str(repository), "status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    command = [
+        "git",
+        "-C",
+        str(repository),
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        "--ignored=matching",
+        "--no-renames",
+    ]
+    if scope is not None:
+        rel_scope = scope.resolve().relative_to(repository.resolve())
+        if rel_scope != Path("."):
+            command.extend(["--", rel_scope.as_posix()])
     try:
-        result = subprocess.run(  # noqa: S603
-            [*command, "--ignored=matching", "--no-renames"], capture_output=True, check=False, timeout=SCAN_TIMEOUT
-        )
+        result = subprocess.run(command, capture_output=True, check=False, timeout=SCAN_TIMEOUT)  # noqa: S603
     except (OSError, subprocess.SubprocessError) as error:
         raise ScanError(f"{repository}: {error}") from error
 
@@ -189,11 +241,12 @@ def _git_uncommitted(repository: Path) -> Iterator[Path]:
 def _uncommitted_files(directory: Path) -> Iterator[Path]:
     """Yield the files under ``directory`` that are not committed in a git checkout it holds.
 
-    A checkout contributes only what differs from its last commit; anything outside a checkout is
-    yielded whole. Skipped build directories and symlinks are left out, as gitleaks does.
+    A checkout (or a subdirectory inside one) contributes only what differs from its last commit;
+    anything outside a checkout is yielded whole. Skipped build directories and symlinks are left
+    out, as gitleaks does.
     """
-    if (directory / ".git").exists():
-        yield from _git_uncommitted(directory)
+    if repo := _git_root(directory):
+        yield from _git_uncommitted(repo, scope=directory)
         return
 
     for child in sorted(directory.iterdir()):
@@ -243,11 +296,17 @@ def _is_trusted(path: Path, trusted: list[Path]) -> bool:
     return resolved.is_dir() and any(resolved.is_relative_to(root.resolve()) for root in trusted)
 
 
-def scan_paths(paths: list[str | Path], trusted: list[Path] | None = None) -> tuple[list[Finding], list[str]]:
+def scan_paths(
+    paths: list[str | Path],
+    trusted: list[Path] | None = None,
+    *,
+    uncommitted_git: bool = False,
+) -> tuple[list[Finding], list[str]]:
     """Scan every distinct existing path; return the findings and the paths that could not be scanned.
 
     Descendants of an already-included directory are dropped and the rest are scanned in parallel. A
-    directory under one of the ``trusted`` roots is scanned for its uncommitted files only, see
+    directory under one of the ``trusted`` roots (or any directory when ``uncommitted_git`` is set)
+    is scanned for its uncommitted and ignored files inside git checkouts, see
     :func:`scan_uncommitted`.
     """
     unique = _dedupe_paths(paths)
@@ -259,7 +318,8 @@ def scan_paths(paths: list[str | Path], trusted: list[Path] | None = None) -> tu
 
     def _scan_one(path: str) -> tuple[str, list[Finding] | None]:
         try:
-            if trusted and _is_trusted(Path(path), trusted):
+            target = Path(path)
+            if target.is_dir() and (uncommitted_git or (trusted and _is_trusted(target, trusted))):
                 return path, scan_uncommitted(path)
             return path, scan_path(path)
         except (ScanError, OSError) as error:
@@ -301,20 +361,26 @@ def log_report(report: dict) -> None:
         logger.warning(f"{finding['rule']}: {finding['file']}:{finding['line']}")
 
 
-def build_report(paths: list[str | Path], trusted: list[Path] | None = None) -> dict:
+def build_report(
+    paths: list[str | Path],
+    trusted: list[Path] | None = None,
+    *,
+    uncommitted_git: bool = False,
+) -> dict:
     """Scan ``paths`` and return the report: what a command prints with ``--format json``.
 
     ``status`` is ``findings``, ``error`` (a path could not be scanned: never taken for clean),
     ``clean`` or ``unavailable`` (gitleaks is missing, nothing was scanned); ``failed`` lists the
     paths gitleaks could not scan, which ``scanned`` leaves out. Directories under the ``trusted``
-    roots are scanned for what their git checkouts do not hold committed, see :func:`scan_uncommitted`.
+    roots (or every git checkout when ``uncommitted_git`` is True) are scanned for what their git
+    checkouts do not hold committed, see :func:`scan_uncommitted`.
     """
     paths = _dedupe_paths(paths)
 
     if not gitleaks_available():
         return {"status": "unavailable", "scanned": [], "findings": [], "failed": []}
 
-    findings, failed = scan_paths(paths, trusted)
+    findings, failed = scan_paths(paths, trusted, uncommitted_git=uncommitted_git)
     status = "findings" if findings else "error" if failed else "clean"
     return {
         "status": status,

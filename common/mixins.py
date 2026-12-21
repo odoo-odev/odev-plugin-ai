@@ -34,7 +34,7 @@ from odev.plugins.odev_plugin_ai.common.sandbox.base import (
     forget_git_entries,
     prefetch_git_entries,
 )
-from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report
+from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report, trusted_scan_roots
 from odev.plugins.odev_plugin_ai.common.skills import (
     SKILLS_REPO,
     ensure_skills,
@@ -766,10 +766,19 @@ class AICommandMixin:
         if not targets:
             return True
 
-        # odev's Odoo worktrees hold the Odoo source: only what was added or changed in them is
-        # scanned, as reading all of it keeps gitleaks busy for minutes on a run started with -V.
+        scan_mode = getattr(getattr(getattr(self, "config", None), "ai", None), "scan_mode", "default")
+        if scan_mode == "off" and not self.args.headless:
+            logger.warning("Secret scan skipped (ai.scan_mode = off).")
+            return True
+
+        # odev's Odoo worktrees and core Odoo repositories hold the Odoo source: only what was added
+        # or changed in them is scanned, as reading all of it keeps gitleaks busy for minutes.
         with progress.spinner("Checking the folders the agent will see for secrets"):
-            report = build_report(targets, trusted=[self.odev.worktrees_path])
+            report = build_report(
+                targets,
+                trusted=trusted_scan_roots(self.odev),
+                uncommitted_git=scan_mode == "uncommitted",
+            )
 
         log_report(report)
         if report["status"] == "clean":
