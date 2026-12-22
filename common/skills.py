@@ -338,6 +338,25 @@ def extra_skill_repositories(config) -> list[str]:
     return repos
 
 
+def _checked_out_branch(git) -> str | None:
+    """Return the full name of the branch a clone is on, `None` when it is on none.
+
+    Not `git.branch`, which keeps the last part of the name only: `imp/x` would read as `x`.
+    """
+    if git.repository is None or git.repository.head.is_detached:
+        return None
+
+    return git.repository.active_branch.name
+
+
+def _switch_branch(git, branch: str) -> None:
+    """Check out a branch, also when `git.branch` mistakes the current one for it (`x/main` for `main`)."""
+    if git.branch == branch:
+        git.repository.git.checkout(branch, quiet=True)
+    else:
+        git.checkout(branch)
+
+
 def _refresh_repository(odev, repo: str, pull: bool, branch: str | None = None, refresh: bool = True):
     """Clone a skills repository, or pull it when `pull` is set and the clone already exists.
 
@@ -363,16 +382,17 @@ def _refresh_repository(odev, repo: str, pull: bool, branch: str | None = None, 
         return git
 
     target = branch or getattr(git, "default_branch", None)
-    switch = refresh and target is not None and git.branch != target
+    current = _checked_out_branch(git)
+    switch = refresh and target is not None and current != target
 
     if (pull and refresh) or switch:
         git.fetch(detached=False)
 
         if switch:
             try:
-                git.checkout(target)
+                _switch_branch(git, target)
             except Exception as e:  # noqa: BLE001 - a wrong branch must not leave the agent without skills
-                logger.warning(f"Could not switch {repo!r} to branch {target!r}, staying on {git.branch!r}: {e}")
+                logger.warning(f"Could not switch {repo!r} to branch {target!r}, staying on {current!r}: {e}")
 
         git.pull(force=True)
 

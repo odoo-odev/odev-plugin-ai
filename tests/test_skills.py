@@ -362,11 +362,20 @@ def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     class FakeGit:
         exists = True
         path = Path("/nowhere")
-        branch = "main"
+        full_branch = "main"
         default_branch = "main"
 
         def __init__(self, *_args) -> None:
-            pass
+            self.repository = SimpleNamespace(
+                head=SimpleNamespace(is_detached=False),
+                active_branch=SimpleNamespace(name=self.full_branch),
+                git=SimpleNamespace(checkout=lambda revision, **_: calls.append(f"git checkout {revision}")),
+            )
+
+        @property
+        def branch(self) -> str:
+            """The last part of the name only, as the one of odev."""
+            return self.full_branch.split("/")[-1]
 
         def checkout(self, revision=None, **_kwargs) -> None:
             calls.append(f"checkout {revision}")
@@ -423,6 +432,20 @@ def test_current_branch_is_not_checked_out_again(skills_git: SimpleNamespace) ->
     assert skills_git.calls == ["fetch", "pull"]
 
 
+def test_current_branch_with_a_slash_is_not_checked_out_again(skills_git: SimpleNamespace) -> None:
+    """`imp/x` is not mistaken for `x`, which had every run fetch and check it out again."""
+    skills_git.git_cls.full_branch = "imp/x"
+    _refresh_repository(skills_git.odev, SKILLS_REPO, pull=False, branch="imp/x")
+    assert skills_git.calls == []
+
+
+def test_branch_ending_like_the_target_is_switched(skills_git: SimpleNamespace) -> None:
+    """On `x/main`, `main` is still to be checked out."""
+    skills_git.git_cls.full_branch = "x/main"
+    _refresh_repository(skills_git.odev, SKILLS_REPO, pull=False, branch=None)
+    assert skills_git.calls == ["fetch", "git checkout main", "pull"]
+
+
 def test_headless_run_does_not_switch_branch(skills_git: SimpleNamespace) -> None:
     """A changed branch waits for the next interactive run: a headless one never runs git."""
     skills_git.config.skills.branch = "wip"
@@ -431,7 +454,7 @@ def test_headless_run_does_not_switch_branch(skills_git: SimpleNamespace) -> Non
 
 
 def test_clearing_branch_switches_back_to_default(skills_git: SimpleNamespace) -> None:
-    skills_git.git_cls.branch = "beta"
+    skills_git.git_cls.full_branch = "beta"
     _refresh_repository(skills_git.odev, SKILLS_REPO, pull=False, branch=None)
     assert skills_git.calls == ["fetch", "checkout main", "pull"]
 
