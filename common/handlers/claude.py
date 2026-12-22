@@ -37,7 +37,11 @@ compared against names that were built by something else.
 """
 
 DEFAULT_PERMISSION_MODE = "acceptEdits"
-"""The mode of a session started without -y when the user's Claude settings name none."""
+"""The mode of a session started without -y when the user's Claude settings name none.
+
+Not with --structured: the app in front picks the mode itself (``set_permission_mode`` on
+stdin, as its user chose it), and a mode odev forced at the start would only flash by.
+"""
 
 
 STRUCTURED_FLAGS = (
@@ -238,7 +242,7 @@ class ClaudeHandler(BaseAgentHandler):
             # not turn into a permission prompt per tool.
             allowed_tools.extend(f"mcp__{server}" for server in mcp_server_names)
             cmd.extend(["--allowedTools", ",".join(allowed_tools)])
-            if not self._has_user_permission_mode():
+            if not self.structured and not self._has_user_permission_mode():
                 cmd.extend(["--permission-mode", DEFAULT_PERMISSION_MODE])
         if self.settings_file:
             cmd.extend(["--settings", str(self.settings_file)])

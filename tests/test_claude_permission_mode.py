@@ -1,4 +1,7 @@
-"""The mode Claude Code starts in without -y: its own settings' when they name one, else acceptEdits."""
+"""The mode Claude Code starts in without -y: its own settings' when they name one, else acceptEdits.
+
+With --structured, none: the app in front sets it.
+"""
 
 import json
 from pathlib import Path
@@ -8,11 +11,13 @@ import pytest
 from odev.plugins.odev_plugin_ai.common.handlers.claude import ClaudeHandler
 
 
-def command(home: Path, settings: object | None = None, *, yolo: bool = False) -> list[str]:
+def command(home: Path, settings: object | None = None, *, yolo: bool = False, structured: bool = False) -> list[str]:
     if settings is not None:
         (home / ".claude").mkdir(parents=True, exist_ok=True)
         (home / ".claude" / "settings.json").write_text(json.dumps(settings))
-    return ClaudeHandler("claude", home, None).get_command(None, None, [], None, headless=False, yolo=yolo)
+    handler = ClaudeHandler("claude", home, None)
+    handler.structured = structured
+    return handler.get_command(None, None, [], None, headless=False, yolo=yolo)
 
 
 def mode_in(cmd: list[str]) -> str | None:
@@ -43,3 +48,9 @@ def test_yolo_skips_the_permission_mode(tmp_path: Path) -> None:
     cmd = command(tmp_path, yolo=True)
     assert "--dangerously-skip-permissions" in cmd
     assert mode_in(cmd) is None
+
+
+def test_structured_leaves_the_mode_to_the_app(tmp_path: Path) -> None:
+    cmd = command(tmp_path, structured=True)
+    assert mode_in(cmd) is None
+    assert "--allowedTools" in cmd
