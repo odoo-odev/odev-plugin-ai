@@ -8,7 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from odev.plugins.odev_plugin_ai.common.postgres import _ORPHAN_MIN_AGE_SECONDS, PostgresSandbox
+from odev.plugins.odev_plugin_ai.common import postgres
+from odev.plugins.odev_plugin_ai.common.postgres import (
+    _ORPHAN_MIN_AGE_SECONDS,
+    PostgresSandbox,
+    session_dirs_root,
+)
 
 
 def _old_dir(root: Path, name: str, *children: str) -> Path:
@@ -55,6 +60,32 @@ def test_spares_young_dir(scan_root: Path):
     young.mkdir()
     PostgresSandbox.cleanup_orphans()
     assert young.is_dir()
+
+
+@pytest.fixture
+def disk_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A Linux host without `TMPDIR`, whose /var/tmp is `tmp_path`."""
+    monkeypatch.setattr(postgres.sys, "platform", "linux")
+    monkeypatch.setattr(postgres, "_DISK_TMP", tmp_path)
+    monkeypatch.delenv("TMPDIR", raising=False)
+    return tmp_path
+
+
+def test_session_dirs_are_on_disk_and_reaped_there(disk_tmp: Path):
+    assert session_dirs_root() == disk_tmp
+    assert disk_tmp in PostgresSandbox._scan_dirs()
+
+
+def test_session_dirs_follow_an_explicit_tmpdir(disk_tmp: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("TMPDIR", str(disk_tmp))
+    monkeypatch.setattr(postgres.tempfile, "gettempdir", lambda: "/chosen")
+    assert session_dirs_root() == Path("/chosen")
+
+
+def test_session_dirs_fall_back_without_a_disk_tmp(disk_tmp: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(postgres, "_DISK_TMP", disk_tmp / "missing")
+    monkeypatch.setattr(postgres.tempfile, "gettempdir", lambda: "/default")
+    assert session_dirs_root() == Path("/default")
 
 
 class _Host(PostgresSandbox):
