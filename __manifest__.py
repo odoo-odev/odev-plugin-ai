@@ -19,7 +19,7 @@
 #         incremented.
 # ------------------------------------------------------------------------------
 
-__version__ = "1.9.2"
+__version__ = "1.10.0"
 
 # --- Dependencies -------------------------------------------------------------
 # List other odev plugins from which this current plugin depends.

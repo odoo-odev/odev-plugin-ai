@@ -325,12 +325,12 @@ def extra_skill_repositories(config) -> list[str]:
     """
     repos: list[str] = []
 
-    for repo in config.skills.repositories:
+    for repo in config.skills.sources():
         if repo == SKILLS_REPO:
             continue  # the built-in repository, installed unconditionally
 
         if not _REPOSITORY_NAME.fullmatch(repo):
-            logger.warning(f"Ignoring invalid skills repository {repo!r}: expected 'organization/name'.")
+            logger.warning(f"Ignoring invalid skills repository {repo!r}: expected 'organization/name[:branch]'.")
             continue
 
         repos.append(repo)
@@ -431,13 +431,16 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None,
     :param refresh: Whether the skills repositories may be pulled (see :func:`_refresh_repository`).
     """
     try:
+        config.skills.merge_branch_options(SKILLS_REPO)
+        branches = config.skills.sources()
+
         # Decided once: all skill clones share a single daily refresh schedule and date. A headless
         # run never pulls (see `refresh`).
         pull = refresh and config.skills.is_refresh_needed()
         disabled = set(config.skills.disabled)
         wanted = set(required)
 
-        git = _refresh_repository(odev, SKILLS_REPO, pull, config.skills.branch or None, refresh=refresh)
+        git = _refresh_repository(odev, SKILLS_REPO, pull, branches.get(SKILLS_REPO), refresh=refresh)
 
         skills = {name: path for name, path in _skills_in(git.path / "skills", disabled).items() if name in wanted}
 
@@ -447,7 +450,7 @@ def ensure_skills(odev, config, required: list[str], version: str | None = None,
 
         for repo in extras:
             try:
-                extra = _refresh_repository(odev, repo, pull, config.skills.branches.get(repo), refresh=refresh)
+                extra = _refresh_repository(odev, repo, pull, branches.get(repo), refresh=refresh)
             except Exception as e:  # noqa: BLE001 - a broken extra repo must not sink the others
                 logger.warning(f"Could not install skills from {repo!r}: {e}")
                 continue
