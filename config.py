@@ -293,53 +293,63 @@ class SkillsSection(Section):
         self.set("disabled", ",".join(value))
 
     @property
-    def branch(self) -> str:
-        """Branch of the built-in PS skills repository to install skills from.
-
-        Empty for the default branch of the repository. Handy to try skills that are not merged yet.
-
-            odev config skills.branch my-feature-branch
-        """
-        return self.get("branch", "")
-
-    @branch.setter
-    def branch(self, value: str):
-        self.set("branch", value.strip())
-
-    @property
-    def branches(self) -> dict[str, str]:
-        """Branch of each extra skills repository to install skills from, as ``organization/name:branch``.
-
-        A repository not listed here uses its default branch; the built-in one uses ``skills.branch``.
-
-            odev config skills.branches odoo-ps/bs-ai-skills:my-feature-branch,my-org/skills:beta
-        """
-        pairs = (item.split(":", 1) for item in self.get("branches", "").split(",") if ":" in item)
-        return {repo.strip(): branch.strip() for repo, branch in pairs if repo.strip() and branch.strip()}
-
-    @branches.setter
-    def branches(self, value: dict[str, str] | str):
-        if isinstance(value, str):
-            self.set("branches", value.strip())
-        else:
-            self.set("branches", ",".join(f"{repo}:{branch}" for repo, branch in value.items()))
-
-    @property
     def repositories(self) -> list[str]:
-        """Extra GitHub skill repositories to install from, each as ``organization/name``.
+        """GitHub repositories to install skills from, as ``organization/name`` or ``organization/name:branch``.
 
-        Cloned and refreshed next to the built-in PS skills repository, on the same schedule.
+        Without a branch, the default one of the repository is used. They are cloned and refreshed next
+        to the built-in PS skills repository, which is always installed: list it only to pick its branch.
         Unlike that one, from which only the skills a command declares it needs are taken, every
-        skill these ship is installed: you add a repository here precisely to get its skills.
+        skill the others ship is installed: you add a repository here precisely to get its skills.
         Comma-separated, entries not shaped like ``organization/name`` are ignored.
 
-            odev config skills.repositories odoo-ps/my-extra-skills,my-org/more-skills
+            odev config skills.repositories odoo-ps/ps-ai-skills:beta,my-org/more-skills
         """
         return [s.strip() for s in self.get("repositories", "").split(",") if s.strip()]
 
     @repositories.setter
     def repositories(self, value: list[str]):
         self.set("repositories", ",".join(value))
+
+    def sources(self) -> dict[str, str | None]:
+        """Return the branch of each repository of ``repositories``, `None` for its default one.
+
+        A method and not a property, as :meth:`is_refresh_needed`. Odesk looks for its name to know
+        that ``repositories`` takes branches.
+        """
+        sources: dict[str, str | None] = {}
+
+        for entry in self.repositories:
+            repo, _, branch = entry.partition(":")
+            sources.setdefault(repo.strip(), branch.strip() or None)
+
+        return sources
+
+    def merge_branch_options(self, builtin: str) -> None:
+        """Move the former ``branch`` and ``branches`` options into ``repositories``, then drop them.
+
+        :param builtin: The repository ``branch`` was about.
+        """
+        former = {option: self.get(option) for option in ("branch", "branches")}
+
+        if all(value is None for value in former.values()):
+            return
+
+        sources = self.sources()
+        pairs = (item.partition(":") for item in (former["branches"] or "").split(","))
+        branches = {repo.strip(): branch.strip() for repo, _, branch in pairs}
+
+        for repo in sources:
+            if repo != builtin:
+                sources[repo] = sources[repo] or branches.get(repo) or None
+
+        if former["branch"]:
+            sources[builtin] = sources.get(builtin) or former["branch"]
+
+        self.repositories = [f"{repo}:{branch}" if branch else repo for repo, branch in sources.items()]
+
+        for option, value in former.items():
+            if value is not None:
+                self.delete(option)
 
     @property
     def installed_repositories(self) -> list[str]:

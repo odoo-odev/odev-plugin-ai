@@ -16,6 +16,7 @@ The tree deliberately mixes, in a single home:
 """
 
 import json
+from configparser import ConfigParser
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -285,9 +286,14 @@ def test_agy_user_copy_survives_pruning(pruned: SimpleNamespace) -> None:
 # --- Extra skill repositories ----------------------------------------------------------------
 
 
-def _config(repositories: list[str]) -> SimpleNamespace:
-    """A stand-in config exposing just `skills.repositories`, as the helper reads it."""
-    return SimpleNamespace(skills=SimpleNamespace(repositories=repositories))
+def _config(repositories: list[str], **options: str) -> SimpleNamespace:
+    """A stand-in config with the real `[skills]` section, kept in memory."""
+    from odev.plugins.odev_plugin_ai.config import SkillsSection  # noqa: PLC0415
+
+    parser = ConfigParser()
+    parser.read_dict({"skills": {"repositories": ",".join(repositories), **options}})
+    manager = SimpleNamespace(parser=parser, save=lambda: None, delete=parser.remove_option)
+    return SimpleNamespace(skills=SkillsSection("skills", manager))
 
 
 def test_extra_repositories_are_returned() -> None:
@@ -315,6 +321,33 @@ def test_repositories_leading_out_of_the_clones_are_ignored(repo: str) -> None:
 def test_dotted_repository_names_are_kept() -> None:
     """GitHub allows dots, dashes and underscores in a repository name."""
     assert extra_skill_repositories(_config(["my-org/ai.skills_v2"])) == ["my-org/ai.skills_v2"]
+
+
+def test_branch_of_a_repository() -> None:
+    """`organization/name:branch` names the branch, slashes included, and none means the default one."""
+    config = _config([f"{SKILLS_REPO}:imp/x", "my-org/skills : beta", "other/more"])
+    assert config.skills.sources() == {SKILLS_REPO: "imp/x", "my-org/skills": "beta", "other/more": None}
+    assert extra_skill_repositories(config) == ["my-org/skills", "other/more"]
+
+
+def test_former_branch_options_are_merged() -> None:
+    """`branch` and `branches` move into `repositories` and are gone; a branch named there wins."""
+    config = _config(
+        ["my-org/skills", "my-org/pinned:mine"],
+        branch="wip",
+        branches="my-org/skills:beta,my-org/pinned:old,not/listed:x",
+    )
+    config.skills.merge_branch_options(SKILLS_REPO)
+    assert config.skills.repositories == ["my-org/skills:beta", "my-org/pinned:mine", f"{SKILLS_REPO}:wip"]
+    assert config.skills.get("branch") is None
+    assert config.skills.get("branches") is None
+
+
+def test_empty_former_branch_options_change_nothing() -> None:
+    config = _config(["my-org/skills"], branch="", branches="")
+    config.skills.merge_branch_options(SKILLS_REPO)
+    assert config.skills.repositories == ["my-org/skills"]
+    assert config.skills.get("branch") is None
 
 
 @pytest.fixture
@@ -362,11 +395,20 @@ def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     class FakeGit:
         exists = True
         path = Path("/nowhere")
-        branch = "main"
+        full_branch = "main"
         default_branch = "main"
 
         def __init__(self, *_args) -> None:
-            pass
+            self.repository = SimpleNamespace(
+                head=SimpleNamespace(is_detached=False),
+                active_branch=SimpleNamespace(name=self.full_branch),
+                git=SimpleNamespace(checkout=lambda revision, **_: calls.append(f"git checkout {revision}")),
+            )
+
+        @property
+        def branch(self) -> str:
+            """The last part of the name only, as the one of odev."""
+            return self.full_branch.split("/")[-1]
 
         def checkout(self, revision=None, **_kwargs) -> None:
             calls.append(f"checkout {revision}")
@@ -384,8 +426,8 @@ def skills_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             date=None,
             is_refresh_needed=lambda: True,
             disabled=[],
-            branch="",
-            repositories=[],
+            merge_branch_options=lambda _builtin: None,
+            sources=dict,
             installed_repositories=[],
         )
     )
@@ -423,15 +465,29 @@ def test_current_branch_is_not_checked_out_again(skills_git: SimpleNamespace) ->
     assert skills_git.calls == ["fetch", "pull"]
 
 
+def test_current_branch_with_a_slash_is_not_checked_out_again(skills_git: SimpleNamespace) -> None:
+    """`imp/x` is not mistaken for `x`, which had every run fetch and check it out again."""
+    skills_git.git_cls.full_branch = "imp/x"
+    _refresh_repository(skills_git.odev, SKILLS_REPO, pull=False, branch="imp/x")
+    assert skills_git.calls == []
+
+
+def test_branch_ending_like_the_target_is_switched(skills_git: SimpleNamespace) -> None:
+    """On `x/main`, `main` is still to be checked out."""
+    skills_git.git_cls.full_branch = "x/main"
+    _refresh_repository(skills_git.odev, SKILLS_REPO, pull=False, branch=None)
+    assert skills_git.calls == ["fetch", "git checkout main", "pull"]
+
+
 def test_headless_run_does_not_switch_branch(skills_git: SimpleNamespace) -> None:
     """A changed branch waits for the next interactive run: a headless one never runs git."""
-    skills_git.config.skills.branch = "wip"
+    skills_git.config.skills.sources = lambda: {SKILLS_REPO: "wip"}
     ensure_skills(skills_git.odev, skills_git.config, [], refresh=False)
     assert skills_git.calls == []
 
 
 def test_clearing_branch_switches_back_to_default(skills_git: SimpleNamespace) -> None:
-    skills_git.git_cls.branch = "beta"
+    skills_git.git_cls.full_branch = "beta"
     _refresh_repository(skills_git.odev, SKILLS_REPO, pull=False, branch=None)
     assert skills_git.calls == ["fetch", "checkout main", "pull"]
 
@@ -474,7 +530,11 @@ def test_version_skills_are_announced(monkeypatch: pytest.MonkeyPatch, tmp_path:
     monkeypatch.setattr(module.logger, "info", messages.append)
     config = SimpleNamespace(
         skills=SimpleNamespace(
-            is_refresh_needed=lambda: False, disabled=[], branch="", repositories=[], installed_repositories=[]
+            is_refresh_needed=lambda: False,
+            disabled=[],
+            merge_branch_options=lambda _builtin: None,
+            sources=dict,
+            installed_repositories=[],
         )
     )
     odev = SimpleNamespace(config=SimpleNamespace(paths=SimpleNamespace(repositories=tmp_path)), home_path=tmp_path)
@@ -515,7 +575,7 @@ def test_git_on_a_skills_clone_runs_none_of_its_commands(tmp_path: Path) -> None
 
 
 def test_extra_repository_gets_its_own_branch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """`skills.branches` picks the branch of an extra repository, as `skills.branch` does the built-in one."""
+    """`skills.repositories` picks the branch of an extra repository as of the built-in one."""
     from odev.plugins.odev_plugin_ai.common import skills as module  # noqa: PLC0415
 
     asked: dict[str, str | None] = {}
@@ -526,16 +586,8 @@ def test_extra_repository_gets_its_own_branch(monkeypatch: pytest.MonkeyPatch, t
 
     monkeypatch.setattr(module, "_refresh_repository", refresh)
     monkeypatch.setattr(module, "install_skills", lambda *a, **k: None)
-    config = SimpleNamespace(
-        skills=SimpleNamespace(
-            is_refresh_needed=lambda: False,
-            disabled=[],
-            branch="wip",
-            branches={"my-org/skills": "beta"},
-            repositories=["my-org/skills", "my-org/other"],
-            installed_repositories=[],
-        )
-    )
+    config = _config([f"{module.SKILLS_REPO}:wip", "my-org/skills:beta", "my-org/other"])
+    monkeypatch.setattr(type(config.skills), "is_refresh_needed", lambda _self: False)
     odev = SimpleNamespace(config=SimpleNamespace(paths=SimpleNamespace(repositories=tmp_path)), home_path=tmp_path)
 
     module.ensure_skills(odev, config, [])

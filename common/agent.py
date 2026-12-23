@@ -221,6 +221,14 @@ class AgentCLI(OdevFrameworkMixin):
             if node_bin_dir not in items:
                 items.append(node_bin_dir)
 
+        # Same for the PostgreSQL client tools odev runs ('psql', 'pg_dump', ...): on macOS they are
+        # not in any of the directories below (Postgres.app, keg-only Homebrew 'postgresql@NN').
+        host_psql = shutil.which("psql")
+        if host_psql:
+            psql_bin_dir = str(Path(host_psql).parent)
+            if psql_bin_dir not in items:
+                items.append(psql_bin_dir)
+
         items.extend(
             [
                 str(host_home / ".npm-global" / "bin"),
@@ -350,6 +358,7 @@ class AgentCLI(OdevFrameworkMixin):
 
             agent_cmd.extend(mcp_setup.args)
             agent_cmd.extend(system_prompt_args)
+            agent_program = agent_cmd[0]
 
             sandbox_path = self._build_sandbox_path(active_venv_path, host_home)
             env = {**self._build_env(host_home, sandbox_path, database), **self.handler.agent_env, **mcp_setup.env}
@@ -400,6 +409,7 @@ class AgentCLI(OdevFrameworkMixin):
                 primary_dirs=[Path(d) for d in sandbox_dirs],
                 mcp_servers=mcp_servers,
                 net=net,
+                agent_program=agent_program,
             )
 
             return self.sandbox.execute(spec)

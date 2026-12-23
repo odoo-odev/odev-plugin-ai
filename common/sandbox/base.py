@@ -507,6 +507,8 @@ class ExecutionSpec:
     """Folders of the home the agent may change in a throwaway layer (caches, toolchains)."""
     overlay_binds: list[Path] = field(default_factory=list)
     """Read-only binds of `final_binds` to give a throwaway layer to where bwrap can."""
+    agent_program: str | None = None
+    """The agent's own command, before a wrapper (the network relay) put another in front of it."""
 
 
 class Sandbox(OdevFrameworkMixin, ABC):

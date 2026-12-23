@@ -190,22 +190,21 @@ supported agent you have installed — symlinked for the agents that follow one,
 ```bash
 odev config skills.disabled odoo_upgrade_skill,test_skill  # skip specific skills
 odev config skills.interval 7                              # refresh the skills weekly instead of daily
-odev config skills.branch beta                             # install PS skills from another branch (empty = default)
 odev config skills.repositories my-org/extra-skills        # add your own skill repositories
 ```
 
-You can point the plugin at extra GitHub skill repositories, each as `organization/name` and comma-separated:
+You can point the plugin at extra GitHub skill repositories, each as `organization/name` and comma-separated. Add
+`:branch` to one to install its skills from another branch than its default one:
 
 ```bash
-odev config skills.repositories odoo-ps/ps-extra-skills,my-org/more-skills
+odev config skills.repositories odoo-ps/ps-extra-skills,my-org/more-skills:beta
 ```
+
+The PS repository is always installed; list it only to pick its branch (`odoo-ps/ps-ai-skills:beta`). The former
+`skills.branch` and `skills.branches` options are moved into `skills.repositories` on the next run.
 
 They are cloned next to the PS repository (under `repositories/<organization>/<name>`) and refreshed on the same
-schedule, each on its default branch unless `skills.branches` names another one:
-
-```bash
-odev config skills.branches my-org/more-skills:beta        # organization/name:branch, comma-separated
-```
+schedule.
 
 Unlike the PS repository — from which only the skills a command declares it needs are taken — **every** skill
 these repositories ship is installed, since you add a repository precisely to get its skills. Disable any of them by name
