@@ -3,7 +3,8 @@
 The developer lists them per folder in ``~/.config/odev/ai-mcp.json`` (Odev Desk writes it
 from a project's settings): ``{"<folder>": {"mcpServers": {name: {...}}}}``, a server in
 the format Claude Code and VS Code share - a local one has a ``command``, ``args`` and
-``env``; a remote one a ``url`` (``type`` ``http`` or ``sse``) and ``headers``. A folder's
+``env``; a remote one a ``url`` (``type`` ``http`` or ``sse``) and ``headers`` -, plus
+odev's own ``access``: ``read`` or ``write`` (see `common.mcp_proxy`). A folder's
 servers also serve its sub-folders; on a name both have, the deeper folder's wins.
 
 Only that file is read, never a repository's own ``.mcp.json``: what the agent may start

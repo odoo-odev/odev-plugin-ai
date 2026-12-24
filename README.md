@@ -208,8 +208,20 @@ only):
 
 A folder's servers also serve its sub-folders; on a name both have, the deeper folder's wins. A repository's own
 `.mcp.json` is never read: what the agent may start or reach is your choice, not that of a repository someone else wrote.
-`${VAR}` is replaced from your environment; the servers run inside the sandbox, so a token given that way is readable by
-the agent, like the one handed to `gh`.
+`${VAR}` is replaced from your environment.
+
+A server's `access` says what it may do. It is odev's own setting, taken out before the agent gets the server:
+
+| `access` | Remote server (`url`) | Local server (`command`) |
+| --- | --- | --- |
+| `"read"` | Reached through a filter on your machine, outside the sandbox: only the tools the server marks as reading (`readOnlyHint`) are listed and forwarded, and its headers never enter the sandbox | The same rule, but inside the sandbox: it prevents mistakes, the agent can still read the server's variables |
+| `"write"` | Every tool. With headers, still through the filter, which keeps them out of the sandbox | Every tool |
+| none | Handed over as it is, headers included: servers written before this setting | Every tool |
+
+A tool the server does not mark counts as one that changes data, so a server marking none shows no tool in read only.
+The filter reaches only the address you wrote, follows no redirection, and signs in with the headers only: a server you
+sign in to from a browser needs `"write"` and no headers. The older `sse` type cannot be read only and is left out.
+The servers of the agent's own configuration, and its account's connectors, are not limited by this.
 
 ## Network filter and GitHub tokens
 

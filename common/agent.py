@@ -15,6 +15,7 @@ from .agents_md import SANDBOX_PATH, sandbox_md_ready
 from .editor import PromptEditingAbortedError, edit_prompt
 from .handlers import get_agent_handler
 from .mcp import McpSetup, load_folder_servers
+from .mcp_proxy import GuardedServers
 from .netproxy import NetSession, detect_github_org
 from .postgres import PostgresSandbox
 from .sandbox import ExecutionSpec, get_sandbox
@@ -278,7 +279,8 @@ class AgentCLI(OdevFrameworkMixin):
 
             command_servers = tuple(mcp_servers or ())
             project_folder = Path(sandbox_dirs[0]) if sandbox_dirs else Path.cwd()
-            mcp_servers = {**load_folder_servers(project_folder), **(mcp_servers or {})} or None
+            configured_servers = {**load_folder_servers(project_folder), **(mcp_servers or {})}
+            mcp_servers = AgentCLI._guard_mcp_servers(configured_servers, final_binds, stop) or None
 
             mcp_setup = McpSetup()
             if mcp_servers:
@@ -372,12 +374,24 @@ class AgentCLI(OdevFrameworkMixin):
                 active_venv_path=active_venv_path,
                 odoo_filestore=odoo_filestore_path(host_home, database),
                 primary_dirs=[Path(d) for d in sandbox_dirs],
-                mcp_servers=mcp_servers,
+                # As the user wrote them, for the launch summary: the agent has the guarded ones.
+                mcp_servers={name: configured_servers[name] for name in mcp_servers or {}} or None,
                 net=net,
                 agent_program=agent_program,
             )
 
             return self.sandbox.execute(spec)
+
+    @staticmethod
+    def _guard_mcp_servers(servers: dict, binds: list, stop: contextlib.ExitStack) -> dict:
+        """Apply the access of each MCP server until the run ends (see `common.mcp_proxy`)."""
+        guarded = GuardedServers(servers)
+        stop.callback(guarded.stop)
+        if guarded.directory:
+            stop.enter_context(PostgresSandbox.claim_dirs(guarded.directory))
+            # Read-only: a socket can still be connected to, and nothing added next to it.
+            binds.append((guarded.directory, guarded.directory, True, False))
+        return guarded.servers
 
     def _start_net_session(self, cwd: str) -> NetSession | None:
         """Start the proxy the sandbox reaches the internet through, when `ai.net_filter` is on or audit."""

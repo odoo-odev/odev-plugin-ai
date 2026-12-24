@@ -31,6 +31,8 @@ from odev.common.odoobin import odoo_repositories
 from odev.common.python import PythonEnv
 from odev.common.version import OdooVersion
 
+from odev.plugins.odev_plugin_ai.common.mcp_proxy import READ, access_of
+
 
 if TYPE_CHECKING:
     from odev.plugins.odev_plugin_ai.common.netproxy import NetSession
@@ -643,6 +645,7 @@ class Sandbox(OdevFrameworkMixin, ABC):
                 console.print(
                     f" • {string.stylize(name, 'color.purple')}"
                     + (f" ({string.stylize(target, 'color.purple')})" if target else "")
+                    + (" - read only" if access_of(server) == READ else "")
                 )
 
         if not self.yolo and not console.bypass_prompt:
