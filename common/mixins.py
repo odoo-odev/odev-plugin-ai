@@ -532,13 +532,26 @@ class AICommandMixin:
         just as often - and no more, the date being shared with `odev run` and `odev pull`.
         A worktree that does not exist is left alone: creating one is a clone the run
         did not ask for. Best-effort: offline or failing, the run goes on the source it has.
+
+        odev only records the date of a pull that went through. The attempt is recorded first,
+        so that one interrupted, failed or still running in another run is not started again
+        by every launch, but a day later.
         """
         if not name or not (self.odev.worktrees_path / name).exists():
             return
 
         try:
-            if self.odev.config.repositories.is_pull_needed(name):
-                self.odev.run_command("pull", "-V", name)
+            if not self.odev.config.repositories.is_pull_needed(name):
+                return
+
+            if self.odev.config.ai.is_pull_attempted(name):
+                logger.info(f"The last update of Odoo {name!r} did not finish: run `odev pull -V {name}` to retry now")
+                return
+
+            self.odev.config.ai.set_pull_attempt(name, datetime.now())
+
+            if self.odev.run_command("pull", "-V", name):
+                self.odev.config.ai.set_pull_attempt(name, None)
         except Exception as e:  # noqa: BLE001 - a failed pull must not stop the run
             logger.warning(f"Could not pull the Odoo worktree {name!r}: {e}")
 

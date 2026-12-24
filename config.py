@@ -7,6 +7,9 @@ from odev.common.config import Section
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 """How a refresh date is written to the config file, matching odev's own sections."""
 
+PULL_RETRY_DELAY = timedelta(days=1)
+"""How long a launch waits before pulling again an Odoo worktree whose last pull did not succeed."""
+
 DEFAULT_NET_ALLOW = tuple(
     line.strip()
     for line in (Path(__file__).with_name("net_allow_defaults.txt")).read_text().splitlines()
@@ -140,6 +143,20 @@ class AiSection(Section):
             return False
 
         return datetime.now() >= self.get_update_date(cli) + timedelta(days=self.update_interval)
+
+    def is_pull_attempted(self, worktree: str) -> bool:
+        """Return whether a pull of this Odoo worktree was started within a day and did not succeed (yet)."""
+        value = self.get(f"pull_attempt_{worktree}")
+        return bool(value) and datetime.now() < datetime.strptime(value, DATETIME_FORMAT) + PULL_RETRY_DELAY
+
+    def set_pull_attempt(self, worktree: str, value: datetime | None):
+        """Record when a pull of this Odoo worktree was started, or forget it once it succeeded."""
+        key = f"pull_attempt_{worktree}"
+
+        if value is not None:
+            self.set(key, value.strftime(DATETIME_FORMAT))
+        elif self.get(key):
+            self.delete(key)
 
     @property
     def net_filter(self) -> str:
