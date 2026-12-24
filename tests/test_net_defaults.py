@@ -43,9 +43,10 @@ def test_removing_a_host_without_a_profile_edits_the_shared_list():
 
 
 def test_all_of_googles_apis_are_no_longer_allowed_unasked():
-    """Cloud Storage or Drive would let an agent send files out: only Gemini's APIs stay."""
+    """Cloud Storage or Drive would let an agent send files out: only Gemini's and Antigravity's APIs stay."""
     assert not set(RETIRED_NET_ALLOW) & set(DEFAULT_NET_ALLOW)
-    assert "generativelanguage.googleapis.com" in DEFAULT_NET_ALLOW
+    assert {"generativelanguage.googleapis.com", "aicode.googleapis.com"} <= set(DEFAULT_NET_ALLOW)
+    assert not {"storage.googleapis.com", "drive.googleapis.com"} & set(DEFAULT_NET_ALLOW)
 
 
 def test_a_config_written_with_the_former_defaults_loses_them():

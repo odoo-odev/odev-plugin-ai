@@ -22,11 +22,12 @@ release-assets.githubusercontent.com
 avatars.githubusercontent.com
 githubcopilot.com
 *.githubcopilot.com
-# Gemini and Antigravity: the model, the coding assistant and the sign-in. Not all of Google's
-# APIs: Cloud Storage or Drive would let an agent send files out unasked.
+# Gemini and Antigravity: the model, the coding assistant, the account (plan, settings) and the
+# sign-in. Not all of Google's APIs: Cloud Storage or Drive would let an agent send files out unasked.
 generativelanguage.googleapis.com
 cloudcode-pa.googleapis.com
 daily-cloudcode-pa.googleapis.com
+aicode.googleapis.com
 oauth2.googleapis.com
 www.googleapis.com
 *.gstatic.com
