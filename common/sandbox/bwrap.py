@@ -22,6 +22,7 @@ from odev.common.logging import logging
 from odev.plugins.odev_plugin_ai.common.handlers.base import WRAPPER_MAX_SIZE
 
 from .base import (
+    CHROME_QUIET_FLAGS,
     ExecutionSpec,
     Sandbox,
     collect_git_protection_binds,
@@ -37,6 +38,12 @@ WRAPPER_EXEC_PATTERN = re.compile(rb"^\s*exec\s+[\"']?(/[^\s\"']+)", re.MULTILIN
 Distribution packages may install an agent outside of `/usr` and put a launcher on PATH
 instead, e.g. Arch's `claude-code`: `/usr/bin/claude` runs `exec /opt/claude-code/bin/claude`.
 """
+
+CHROME_GUEST_DIR = "/opt/google/chrome"
+"""Where the agent, and the tools it runs, find Chrome in the sandbox."""
+
+CHROME_REAL_GUEST_DIR = "/opt/google/chrome-for-testing"
+"""Where the browser itself is: the ``chrome`` of `CHROME_GUEST_DIR` is a launcher for it."""
 
 SANDBOX_VISIBLE_ROOTS = (Path("/usr"),)
 """Host directories the sandbox already exposes as they are, whatever is installed under them."""
@@ -198,6 +205,26 @@ class BwrapSandbox(Sandbox):
                     cmd.extend(["--ro-bind-try", str(xauth_path), str(xauth_path)])
                     cmd.extend(["--setenv", "XAUTHORITY", str(xauth_path)])
 
+    @staticmethod
+    def _chrome_binds(chrome_dir: Path, sandbox_tmp: Path) -> list[str]:
+        """Bind the Chrome installation, its binary and its paks/libs, with a quiet launcher.
+
+        The flags are not only in the wrapper of ``ODOO_BROWSER_BIN``: agents often start
+        ``/opt/google/chrome/chrome`` themselves, and each start then asked the user about the
+        sites Chrome looks for updates on. The binary finds its files next to itself, hence the
+        second mount of the whole directory for the launcher to run it from.
+        """
+        launcher = sandbox_tmp / "chrome-launcher"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        flags = " ".join(CHROME_QUIET_FLAGS)
+        launcher.write_text(f'#!/bin/sh\nexec {CHROME_REAL_GUEST_DIR}/chrome {flags} "$@"\n')
+        launcher.chmod(0o755)
+        return [
+            *("--ro-bind", str(chrome_dir), CHROME_REAL_GUEST_DIR),
+            *("--ro-bind", str(chrome_dir), CHROME_GUEST_DIR),
+            *("--ro-bind", str(launcher), f"{CHROME_GUEST_DIR}/chrome"),
+        ]
+
     def _add_system_binds(
         self, cmd: list[str], host_home: Path, sandbox_tmp: Path, cwd: str, odoo_filestore: Path | None = None
     ) -> None:
@@ -214,11 +241,8 @@ class BwrapSandbox(Sandbox):
         chrome_guest_bin = None
         chrome_bound = False
         if chrome_exe:
-            # Bind the Chrome installation to /opt/google/chrome in the sandbox
-            # We bind the directory containing the binary and its paks/libs
-            chrome_dir = chrome_exe.parent
-            cmd.extend(["--ro-bind", str(chrome_dir), "/opt/google/chrome"])
-            chrome_guest_bin = "/opt/google/chrome/chrome"
+            chrome_guest_bin = f"{CHROME_GUEST_DIR}/chrome"
+            cmd.extend(self._chrome_binds(chrome_exe.parent, sandbox_tmp))
             chrome_bound = True
 
         # Use the Chrome utility to generate a wrapper in the guest /tmp

@@ -156,6 +156,33 @@ def test_nobody_to_ask_means_refused(runtime_dir: Path) -> None:
     assert session.blocked == {"new.example": 1}
 
 
+def test_browser_background_hosts_are_refused_without_asking(runtime_dir: Path) -> None:
+    asked: list[str] = []
+
+    def prompter(host: str, port: int, profile: str, timeout: float) -> str:
+        asked.append(host)
+        return "session"
+
+    own = "update.googleapis.com"
+    session, allowing = (
+        netproxy.NetSession(
+            profile="", allow=allow, deny=[], github_token=None, cwd="/w", on_always=print, prompter=prompter
+        )
+        for allow in ([], [own])
+    )
+    try:
+        assert session._authorize(own, 443)[0] is False
+        assert session._authorize("firefox.settings.services.mozilla.com", 443)[0] is False
+        assert allowing._authorize(own, 443)[0] is True
+        assert asked == []
+        # A site the agent may want is still a question.
+        assert session._authorize("www.google.com", 443)[0] is True
+        assert asked == ["www.google.com"]
+    finally:
+        session.stop()
+        allowing.stop()
+
+
 def test_local_prompter_is_used_when_no_socket_client_is_connected(runtime_dir: Path) -> None:
     """Without Odesk or `odev ai-net`, the local prompter (tmux / notify-send) answers."""
     seen: list[tuple[str, int, str]] = []
