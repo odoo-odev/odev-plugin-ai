@@ -60,7 +60,12 @@ class ClaudeHandler(BaseAgentHandler):
     # The folders the user opened next to the main one come in through --add-dir, whose
     # CLAUDE.md Claude Code skips unless told otherwise: the rules of such a repository
     # would then hold only when the session happens to start in it.
-    agent_env = {"CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1"}
+    # File checkpointing is always on in the terminal, where /rewind puts back the files Claude
+    # changed; with --structured it has to be asked for, or the same request is refused.
+    agent_env = {
+        "CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD": "1",
+        "CLAUDE_CODE_ENABLE_SDK_FILE_CHECKPOINTING": "1",
+    }
 
     def get_config_dirs(self):
         return [".claude", ".config/claude"]
