@@ -624,6 +624,21 @@ def test_ports_are_published_and_none_after_stop(tmp_path: Path) -> None:
     assert publisher.mapping == {}
 
 
+def test_a_restarted_service_keeps_its_port(tmp_path: Path) -> None:
+    probe = socket.create_server(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    publisher = netproxy.PortPublisher(tmp_path / "info.json", tmp_path / "in.sock", set(), lambda _: None)
+
+    for _ in range(3):
+        publisher._sync({port})
+        assert publisher.mapping == {port: port}
+        time.sleep(0.05)  # the thread is blocked in accept() when the service stops
+        publisher._sync(set())
+        assert publisher.mapping == {}
+    publisher.stop()
+
+
 def test_github_tunnel_refuses_data_sent_with_the_connect(runtime_dir: Path) -> None:
     """The TLS to GitHub is opened by the proxy: a ClientHello sent along with the CONNECT would be lost."""
     session = netproxy.NetSession(

@@ -1169,6 +1169,18 @@ def listening_ports(pid: int) -> set[int]:
     return ports
 
 
+def _stop_listening(server: socket.socket) -> None:
+    """Close ``server`` and free its port at once.
+
+    A thread blocked in ``accept`` keeps a closed socket listening until the next connection:
+    ``shutdown`` wakes it up first, otherwise the port stays taken for the rest of the run.
+    """
+    with contextlib.suppress(OSError):
+        server.shutdown(socket.SHUT_RDWR)
+    with contextlib.suppress(OSError):
+        server.close()
+
+
 class PortPublisher:
     """Mirror on the host's 127.0.0.1 the ports the sandbox listens on."""
 
@@ -1194,8 +1206,7 @@ class PortPublisher:
             servers = [server for _, server in self.published.values()]
             self.published.clear()
         for server in servers:
-            with contextlib.suppress(OSError):
-                server.close()
+            _stop_listening(server)
 
     def _pid(self) -> int | None:
         with contextlib.suppress(OSError, ValueError, KeyError):
@@ -1226,8 +1237,7 @@ class PortPublisher:
                     threading.Thread(target=self._accept, args=(port, server), daemon=True).start()
                     changed = True
             for port in set(self.published) - current:
-                with contextlib.suppress(OSError):
-                    self.published.pop(port)[1].close()
+                _stop_listening(self.published.pop(port)[1])
                 changed = True
         return changed
 
