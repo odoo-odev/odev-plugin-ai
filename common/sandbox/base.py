@@ -37,6 +37,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+CHROME_QUIET_FLAGS = (
+    "--disable-background-networking",
+    "--disable-component-update",
+    "--google-base-url=http://127.0.0.1:9/",
+)
+"""Keep Chrome from contacting Google on its own: with the network proxy, each start of the browser
+asked the user about sites the agent never needed. The last one, a port nothing listens on, stops
+what it preloads from www.google.com; a page of Google the agent opens is not concerned. What no
+flag stops goes to the hosts of `netproxy.BROWSER_OWN_HOSTS`."""
+
 
 def open_code_inside_workspaces(
     binds: list[tuple[Path, Path, bool, bool]], code: set[Path]

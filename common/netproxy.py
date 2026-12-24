@@ -189,6 +189,43 @@ DENIED_MEMO_SECONDS = 30
 ASK_TIMEOUT = 60
 """How long a connection waits for an answer before it is refused."""
 
+BROWSER_OWN_HOSTS = frozenset(
+    {
+        # Chrome, Chromium
+        "android.clients.google.com",
+        "clients2.google.com",
+        "content-autofill.googleapis.com",
+        "optimizationguide-pa.googleapis.com",
+        "redirector.gvt1.com",
+        "update.googleapis.com",
+        # Firefox, and the start page Fedora gives it
+        "ads.mozilla.org",
+        "aus5.mozilla.org",
+        "content-signature-2.cdn.mozilla.net",
+        "contile.services.mozilla.com",
+        "detectportal.firefox.com",
+        "firefox-settings-attachments.cdn.mozilla.net",
+        "firefox.settings.services.mozilla.com",
+        "incoming.telemetry.mozilla.org",
+        "location.services.mozilla.com",
+        "merino.services.mozilla.com",
+        "normandy.cdn.mozilla.net",
+        "ohttp-gateway-merino.services.mozilla.com",
+        "push.services.mozilla.com",
+        "safebrowsing.googleapis.com",
+        "services.addons.mozilla.org",
+        "shavar.services.mozilla.com",
+        "start.fedoraproject.org",
+        "tracking-protection.cdn.mozilla.net",
+        "versioncheck-bg.addons.mozilla.org",
+        "versioncheck.addons.mozilla.org",
+    }
+)
+"""What Chrome and Firefox contact by themselves as they start (updates, extensions, usage figures, push messages,
+clock, start page), and no flag fully stops: refused without asking the user, who cannot tell what it is for.
+Not allowed by default either: the proxy cannot tell the browser from any other program of the sandbox, and some of
+these hosts accept uploads. Pages work without. One allowed in `ai.net_allow` still goes through."""
+
 EPHEMERAL_PORT_START = 32768
 """Linux ephemeral port range start: internal IPC sockets (e.g. Antigravity, Node) bind here."""
 
@@ -1544,9 +1581,15 @@ class NetSession:
             choice = "deny"
         self.hub.answer(ask_id, choice)
 
-    def _authorize(self, host: str, port: int) -> tuple[bool, str]:
+    def _decide(self, host: str) -> tuple[str, str]:
+        """Return the decision on ``host`` before anyone is asked, and where it comes from."""
         decision = self.policy.decide(host)
-        source = "rule"
+        if decision == "ask" and not self.audit and host.lower().rstrip(".") in BROWSER_OWN_HOSTS:
+            return "deny", "browser"
+        return decision, "rule"
+
+    def _authorize(self, host: str, port: int) -> tuple[bool, str]:
+        decision, source = self._decide(host)
         if decision == "ask":
             if self.audit:
                 self.audited[host] = self.audited.get(host, 0) + 1
@@ -1596,7 +1639,11 @@ class NetSession:
                     if answer != "deny":
                         self._notify_rules()
         else:
-            why = "denied by the configuration"
+            why = (
+                "the browser's own background traffic; `odev ai-net allow <host>` lets it through"
+                if source == "browser"
+                else "denied by the configuration"
+            )
         self._log(f"{decision} {host}:{port}")
         self._record_event(decision, host, port, source)
         if decision != "allow":

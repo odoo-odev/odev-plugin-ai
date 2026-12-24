@@ -32,6 +32,7 @@ from odev.common.console import console
 from odev.common.logging import logging
 
 from .base import (
+    CHROME_QUIET_FLAGS,
     PROTECTED_DESK_DIRS_RELATIVE,
     ExecutionSpec,
     Sandbox,
@@ -207,6 +208,7 @@ class SeatbeltSandbox(Sandbox):
             "            --disable-font-subpixel-positioning \\\n"
             "            --hide-scrollbars \\\n"
             "            --window-size=1366,768 \\\n"
+            f"            {' '.join(CHROME_QUIET_FLAGS)} \\\n"
             '            "$@"\n'
             "    fi\n"
             "done\n"

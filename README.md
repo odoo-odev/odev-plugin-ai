@@ -218,6 +218,11 @@ proxy running on your machine. Only the hosts of `ai.net_allow` (and `ai.net_all
 asked about through Odesk, a tmux popup, a desktop notification or `odev ai-net`, and refused when nobody answers.
 `audit` lets everything through and lists the extra hosts at the end of the session.
 
+Chrome and Firefox contact sites by themselves each time the agent opens a page. odev starts Chrome with flags that stop
+most of it, and refuses the hosts left for both browsers (updates, start page, usage figures, clock) without asking.
+They are not allowed by default, because an allowed host is open to every program of the sandbox and not only to the
+browser: list one in `ai.net_allow` to let it through.
+
 The default hosts (agents, GitHub, package registries) are listed in `net_allow_defaults.txt`. odev writes them to
 `ai.net_allow` on its first run, so hosts added to that file later do not reach an existing config on their own: Odesk
 shows the missing ones and restores them with its Sync button, or add them with `odev config ai.net_allow`.
