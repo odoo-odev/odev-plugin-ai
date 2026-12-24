@@ -14,11 +14,11 @@ class RecordingHandler:
     def get_config_dirs(self):
         return []
 
-    def get_persistent_dirs(self):
+    def get_config_files(self):
         return []
 
-    def get_global_config_name(self):
-        return None
+    def get_login_files(self):
+        return []
 
     def get_agent_config_rel_path(self):
         return ".agent"
@@ -35,7 +35,6 @@ def trusted(tmp_path: Path, paths: list[str]) -> list[str]:
     sandbox = SimpleNamespace(
         handler=handler,
         odev=SimpleNamespace(home_path=tmp_path / "odev"),
-        _copy_agent_credentials=lambda *args: None,
     )
     Sandbox._prepare_agent_config(sandbox, tmp_path / "playground", paths, tmp_path / "home")
     return handler.trusted

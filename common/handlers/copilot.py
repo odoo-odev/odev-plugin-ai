@@ -76,11 +76,8 @@ class CopilotHandler(BaseAgentHandler):
     def get_config_dirs(self):
         return [".copilot", ".config/github-copilot"]
 
-    def get_persistent_dirs(self):
-        return [".copilot", ".config/github-copilot"]
-
-    def get_creds_files(self):
-        return ["config.json", "hosts.json"]
+    def get_session_dirs(self, cwd: str) -> list[str]:
+        return [".copilot/session-state"]
 
     def get_agent_config_rel_path(self):
         return ".copilot"
@@ -127,16 +124,17 @@ class CopilotHandler(BaseAgentHandler):
         if yolo:
             cmd.append("--yolo")
         else:
-            cmd.extend(
-                [
-                    "--allow-tool=read",
-                    "--allow-tool=write",
-                    "--allow-tool=shell(rtk:*)",
-                    "--allow-tool=shell(odev:*)",
-                    "--allow-tool=shell(git:*)",
-                    "--allow-tool=shell(pre-commit:*)",
-                ]
-            )
+            cmd.extend(["--allow-tool=read", "--allow-tool=write"])
+            # With content written by others in the prompt, no command runs unasked (see ClaudeHandler).
+            if not self.untrusted_prompt:
+                cmd.extend(
+                    [
+                        "--allow-tool=shell(rtk:*)",
+                        "--allow-tool=shell(odev:*)",
+                        "--allow-tool=shell(git:*)",
+                        "--allow-tool=shell(pre-commit:*)",
+                    ]
+                )
         if model and model != "auto":
             cmd.extend(["-m", model])
         for path in self._guest_paths(all_candidate_paths):

@@ -55,6 +55,7 @@ STRUCTURED_FLAGS = (
 
 class ClaudeHandler(BaseAgentHandler):
     structured_protocol = "claude"
+    plans = True
     system_prompt_flag = "--append-system-prompt"
     instructions_file = ".claude/CLAUDE.md"
     # The folders the user opened next to the main one come in through --add-dir, whose
@@ -65,25 +66,15 @@ class ClaudeHandler(BaseAgentHandler):
     def get_config_dirs(self):
         return [".claude", ".config/claude"]
 
-    def get_persistent_dirs(self):
-        return [".claude", ".config/claude", ".opencode"]
-
     def get_config_files(self):
         return [".claude.json"]
 
-    def get_creds_files(self):
-        return [
-            "claude-credentials.json",
-            ".credentials.json",
-            "hosts.json",
-            "hosts.yml",
-            "config.yml",
-            "settings.json",
-            "policy-limits.json",
-        ]
+    def get_session_dirs(self, cwd: str) -> list[str]:
+        # This folder's conversations only: the others hold what other customers' sessions read.
+        return [f".claude/projects/{NON_SLUG_CHARACTERS.sub('-', cwd)}"]
 
-    def get_global_config_name(self):
-        return ".claude.json"
+    def get_login_files(self) -> list[str]:
+        return [".claude/.credentials.json"]
 
     def get_agent_config_rel_path(self):
         return ".claude"
@@ -229,10 +220,19 @@ class ClaudeHandler(BaseAgentHandler):
             # --resume, not --session-id: the latter *names a new* session, and handed
             # the id of one that already exists it refuses to start at all.
             cmd.extend(["--resume", resume])
-        if yolo:
+        if self.plan_first:
+            # Planning wins over -y and over the user's own mode: asked for this run, it is what
+            # holds the writes back until the plan is approved.
+            cmd.extend(["--permission-mode", "plan"])
+        elif yolo:
             cmd.append("--dangerously-skip-permissions")
         else:
-            allowed_tools = ["Bash(rtk:*)", "Bash(odev:*)", "Bash(git:*)", "Bash(pre-commit:*)", "Read", "Edit"]
+            # With content written by others in the prompt, no command runs unasked: git, odev and
+            # pre-commit (which runs what a repository configures) each go by the user first.
+            commands = (
+                [] if self.untrusted_prompt else ["Bash(rtk:*)", "Bash(odev:*)", "Bash(git:*)", "Bash(pre-commit:*)"]
+            )
+            allowed_tools = [*commands, "Read", "Edit"]
             # Tools of a server are named mcp__<server>__<tool>; the bare server name
             # allows all of them, so a prompt telling the agent to call an MCP tool does
             # not turn into a permission prompt per tool.

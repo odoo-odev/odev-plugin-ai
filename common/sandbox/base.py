@@ -9,15 +9,17 @@ import os
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from concurrent.futures import CancelledError, Future
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -30,6 +32,10 @@ from odev.common.mixins.framework import OdevFrameworkMixin
 from odev.common.odoobin import odoo_repositories
 from odev.common.python import PythonEnv
 from odev.common.version import OdooVersion
+
+from odev.plugins.odev_plugin_ai.common.mcp import SERVERS_FILE
+from odev.plugins.odev_plugin_ai.common.sandbox.git_aftercare import aftercare, report
+from odev.plugins.odev_plugin_ai.common.sandbox.login_sync import LoginSync, read_login
 
 
 if TYPE_CHECKING:
@@ -81,6 +87,43 @@ _GIT_PROTECTED_ENTRIES: tuple[str, ...] = ("hooks", "config", "config.worktree")
 _GIT_WORKTREE_PROTECTED_ENTRIES: tuple[str, ...] = ("commondir", "config.worktree", "gitdir")
 
 
+def pre_commit_cache(host_home: Path) -> Path | None:
+    """The host's pre-commit cache, when it exists: the hook environments pre-commit runs on the host.
+
+    The sandbox needs it writable (`pre-commit run` installs what it misses), but a hook
+    environment the agent rewrote there would later run on the host, outside the sandbox, at the
+    user's next commit. The backends give the sandbox a copy it may change and lose.
+    """
+    if home := os.environ.get("PRE_COMMIT_HOME"):
+        path = Path(home)
+    elif xdg := os.environ.get("XDG_CACHE_HOME"):
+        path = Path(xdg) / "pre-commit"
+    else:
+        path = host_home / ".cache" / "pre-commit"
+    return path if path.is_dir() else None
+
+
+def shielded_pre_commit_cache(host_home: Path, writable: Iterable[Path]) -> Path | None:
+    """The host's pre-commit cache when the sandbox could write it through a writable folder."""
+    cache = pre_commit_cache(host_home)
+    if cache is None or not any(cache.is_relative_to(d) for d in writable):
+        return None
+    return cache
+
+
+def seed_pre_commit_home(cache: Path, home: Path) -> Path:
+    """Make `home` a pre-commit cache of its own that still uses the environments of `cache`.
+
+    pre-commit finds a hook's environment through its database, which holds absolute paths:
+    a copy of it alone reuses every environment of `cache`, read-only, and what pre-commit
+    installs next goes to `home`.
+    """
+    home.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        shutil.copy2(cache / "db.db", home / "db.db")
+    return home
+
+
 def _worktree_outside_binds(admin_dir: Path, writable_roots: list[Path]) -> bool:
     """Tell whether a live worktree's folder lies outside every writable bind.
 
@@ -123,6 +166,18 @@ def _collect_worktree_binds(
     return result
 
 
+def _ensure_hooks_dir(git_dir: Path) -> None:
+    """Create a repository's missing ``hooks`` folder, empty, so it can be mounted read-only.
+
+    A repository made without git's template has none: unprotected, the agent could create it
+    and put in a hook that git, run on the host, would then execute outside the sandbox.
+    """
+    hooks = git_dir / "hooks"
+    if not hooks.exists() and not hooks.is_symlink():
+        with contextlib.suppress(OSError):
+            hooks.mkdir()
+
+
 def _collect_git_dir_binds(
     git_dir: Path, guest_git_dir: Path, writable_roots: list[Path]
 ) -> list[tuple[Path, Path, bool]]:
@@ -139,6 +194,7 @@ def _collect_git_dir_binds(
     """
     result: list[tuple[Path, Path, bool]] = [(git_dir, guest_git_dir, False)]
 
+    _ensure_hooks_dir(git_dir)
     for entry in _GIT_PROTECTED_ENTRIES:
         src = git_dir / entry
         if src.exists() and not src.is_symlink():
@@ -165,13 +221,20 @@ def _collect_git_dir_binds(
     return result
 
 
-def _walk_git_entries(root: Path) -> list[Path]:
+def walk_git_entries(root: Path) -> list[Path]:
     """Return the ``.git`` directories and files under ``root``, a folder's own before its subfolders'.
 
-    Symlinks are left out, and neither ``.git`` nor ``_GIT_SCAN_SKIP_DIRS`` is descended into.
+    With them, the folders git takes for a repository without a ``.git`` (a bare one: ``HEAD``,
+    ``objects``, ``refs``): started inside one, it reads its config and runs its hooks all the same.
+    Symlinks are left out, and neither a repository's git folder nor ``_GIT_SCAN_SKIP_DIRS`` is
+    descended into.
     """
     found: list[Path] = []
     for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        if "HEAD" in filenames and "objects" in dirnames and "refs" in dirnames:
+            found.append(Path(dirpath))
+            dirnames[:] = []
+            continue
         git_path = Path(dirpath) / ".git"
         if (".git" in dirnames or ".git" in filenames) and not git_path.is_symlink():
             found.append(git_path)
@@ -212,7 +275,7 @@ def prefetch_git_entries(roots: Iterable[str | Path]) -> None:
         for path, future in pending:
             if future.set_running_or_notify_cancel():
                 try:
-                    future.set_result(_walk_git_entries(path))
+                    future.set_result(walk_git_entries(path))
                 except Exception as error:  # noqa: BLE001 - handed to the caller, who walks again
                     future.set_exception(error)
 
@@ -240,19 +303,44 @@ def _git_entries(root: Path) -> list[Path]:
             return future.result()
         except (Exception, CancelledError) as error:  # noqa: BLE001 - walked again below
             logger.debug(f"The search for repositories under {root} started ahead of time failed: {error}")
-    return _walk_git_entries(root)
+    return walk_git_entries(root)
 
 
-def writable_infrastructure(odev) -> list[Path]:
-    """Return the odev folders every sandbox mounts read-write, besides the folders of the run.
+def shared_infrastructure(odev) -> list[Path]:
+    """Return the odev folders every sandbox sees besides the folders of the run.
 
-    odev needs write access there for its git operations and worktree management.
+    Shared by every session and used by odev on the host: the sandbox writes there into a
+    throwaway layer (read-only where bwrap cannot lay one), never into the folders themselves.
+    A folder of the run inside them, such as the worktree of `-V`, stays writable.
     """
     return [
         odev.home_path / "worktrees",
         odev.home_path / "virtualenvs",
         *(repository.path for repository in odoo_repositories(enterprise=True)),
     ]
+
+
+def worktree_git_dirs(binds: list[tuple[Path, Path, bool, bool]]) -> list[Path]:
+    """Return the repositories of the worktrees opened read-write that no read-write bind holds.
+
+    A worktree keeps its commits in its repository's ``.git``: under the shared folders, that
+    one is in a throwaway layer, and the commits made in the worktree would be lost with it.
+    """
+    writable = [src.resolve() for src, _dst, ro, _primary in binds if not ro]
+    found: list[Path] = []
+    for src, _dst, ro, primary in binds:
+        pointer = src / ".git"
+        if ro or not primary or not pointer.is_file() or pointer.is_symlink():
+            continue
+        try:
+            gitdir = Path(pointer.read_text().strip().removeprefix("gitdir:").strip())
+            gitdir = (src / gitdir).resolve() if not gitdir.is_absolute() else gitdir.resolve()
+            common = (gitdir / (gitdir / "commondir").read_text().strip()).resolve()
+        except OSError:
+            continue
+        if common.name == ".git" and common.is_dir() and not any(common.is_relative_to(w) for w in writable):
+            found.append(common)
+    return list(dict.fromkeys(found))
 
 
 def collect_git_protection_binds(
@@ -283,6 +371,11 @@ def collect_git_protection_binds(
     for src, dst, ro, _primary in binds:
         if ro or not src.is_dir() or src.is_symlink():
             continue
+        if src.name == ".git":
+            # The repository of a worktree of the run, bound on its own (see `worktree_git_dirs`).
+            for item in _collect_git_dir_binds(src, dst, writable_roots):
+                add(item)
+            continue
         for git_path in _git_entries(src):
             guest = dst / git_path.relative_to(src)
             if git_path.is_dir():
@@ -292,6 +385,54 @@ def collect_git_protection_binds(
                 add((git_path, guest, True))
 
     return result
+
+
+_CONFIG_COPY_SKIP: frozenset[str] = frozenset(
+    {
+        # Conversations: bound apart, this folder's only (see `get_session_dirs`).
+        "projects",
+        "session-state",
+        # Histories and caches the agent rebuilds: copied, they would only slow the start.
+        "backups",
+        "cache",
+        "debug",
+        "downloads",
+        "file-history",
+        "logs",
+        "paste-cache",
+        "shell-snapshots",
+        "telemetry",
+        "todos",
+    }
+)
+"""Names left out at the top of an agent's config folder when it is copied for a session."""
+
+
+def copy_config_tree(source: Path, target: Path) -> None:
+    """Copy an agent's config folder for a session, links as links, sockets and the like left out."""
+    if not source.is_dir() or source.is_symlink():
+        return
+
+    def skipped(directory: str, names: list[str]) -> set[str]:
+        top = Path(directory) == source
+        out = set()
+        for name in names:
+            mode = os.lstat(Path(directory) / name).st_mode
+            if (top and name in _CONFIG_COPY_SKIP) or not (
+                stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode)
+            ):
+                out.add(name)
+        return out
+
+    try:
+        shutil.copytree(source, target, symlinks=True, ignore=skipped, dirs_exist_ok=True)
+    except (shutil.Error, OSError) as e:
+        logger.debug(f"Some files of {source} were not copied for the session: {e}")
+
+
+def _interrupt(signum: int, _frame: object) -> None:
+    """Turn a signal into an interrupt, which the backends handle as the agent's end."""
+    raise KeyboardInterrupt(f"signal {signum}")
 
 
 PROTECTED_DESK_DIRS_RELATIVE: tuple[str, ...] = (
@@ -343,7 +484,7 @@ class ExecutionSpec:
     agent_cmd: list[str]
     final_binds: list[tuple[Path, Path, bool, bool]]
     agent_dirs: list[Path]
-    agent_files: list[Path]
+    """Folders of the home bound read-write: where the agent keeps its conversations."""
     env: dict[str, str]
     secrets: list[tuple[str, str]]
     cwd: str
@@ -358,10 +499,14 @@ class ExecutionSpec:
     odoo_filestore: Path | None = None
     primary_dirs: list[Path] | None = None
     mcp_servers: dict | None = None
-    keep_db: Callable[[], None] | None = None
-    """Saves the session's database to the host; run while the ephemeral cluster is still up."""
     net: "NetSession | None" = None
     """The proxy the sandbox reaches the internet through; None keeps the host's network."""
+    agent_ro_dirs: list[Path] = field(default_factory=list)
+    """Folders of the home the agent reads only (instructions, skills)."""
+    agent_overlay_dirs: list[Path] = field(default_factory=list)
+    """Folders of the home the agent may change in a throwaway layer (caches, toolchains)."""
+    overlay_binds: list[Path] = field(default_factory=list)
+    """Read-only binds of `final_binds` to give a throwaway layer to where bwrap can."""
     agent_program: str | None = None
     """The agent's own command, before a wrapper (the network relay) put another in front of it."""
 
@@ -426,6 +571,32 @@ class Sandbox(OdevFrameworkMixin, ABC):
             (Path(dirpath) / name).relative_to(root) for dirpath, _, filenames in os.walk(root) for name in filenames
         }
 
+    def _after_session(
+        self, spec: "ExecutionSpec", host_home: Path, home_before: set[Path], *, keep_scratch: bool = False
+    ) -> None:
+        """What every backend does once the agent has ended, each step whatever the others did.
+
+        Save the logins it renewed (first: a session killed has little time left), turn off what
+        runs commands in the git repositories the agent made, keep the files it left in its
+        temporary home, then remove the session's folders.
+        """
+        try:
+            self._write_back_logins(spec.playground, host_home)
+        except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
+            logger.warning(f"Could not save the renewed login of the agent: {e}")
+        self._end_pg(spec)
+        try:
+            writable = [src for src, _dst, ro, _primary in spec.final_binds if not ro]
+            report(aftercare(writable, getattr(self, "_git_protected", set()), walk_git_entries))
+        except Exception as e:  # noqa: BLE001 - the cleanup below still has to run
+            logger.warning(f"Could not check the git repositories the agent made: {e}")
+        try:
+            self._rescue_home_files(spec.playground, home_before)
+        except Exception as e:  # noqa: BLE001 - a failed rescue must not keep the cleanup below from running
+            logger.warning(f"Could not look for files left in the temporary home of the agent: {e}")
+        scratch = [] if keep_scratch else [spec.sandbox_tmp]
+        self._cleanup_paths([spec.playground, *scratch, spec.proxy_dir, spec.pg_data_dir])
+
     def _rescue_home_files(self, home: Path, before: set[Path]) -> Path | None:
         """Move the files the agent left in its temporary home to the playground.
 
@@ -460,12 +631,21 @@ class Sandbox(OdevFrameworkMixin, ABC):
         if not strays:
             return None
 
-        target = self.odev.home_path / "playground" / f"recovered-{datetime.now():%Y%m%d-%H%M%S}"
+        # A new folder of its own, never one of a name known in advance: the playground can be the
+        # working folder of a session, where an agent could have left a link of that name.
+        playground = self.odev.home_path / "playground"
+        playground.mkdir(parents=True, exist_ok=True)
+        target = Path(tempfile.mkdtemp(prefix=f"recovered-{datetime.now():%Y%m%d-%H%M%S}-", dir=playground))
+        target.chmod(0o755)
         moved: list[Path] = []
         for rel in strays:
+            source = home / rel
+            # Neither the file nor a folder on its way may be a link: the move would follow it.
+            if any(p.is_symlink() for p in (source, *source.parents) if p.is_relative_to(home) and p != home):
+                continue
             try:
                 (target / rel).parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(home / rel, target / rel)
+                shutil.move(source, target / rel)
                 moved.append(rel)
             except OSError as e:
                 logger.warning(f"Could not recover {rel} from the temporary home of the agent: {e}")
@@ -520,7 +700,9 @@ class Sandbox(OdevFrameworkMixin, ABC):
         self,
         binds: list[tuple[Path, Path, bool, bool]],
         agent_dirs: list[Path],
-        agent_files: list[Path],
+        agent_ro_dirs: list[Path] | None = None,
+        agent_overlay_dirs: list[Path] | None = None,
+        overlay_binds: list[Path] | None = None,
         database: str | None = None,
         db_user: str | None = None,
         ephemeral_pg: bool = True,
@@ -596,16 +778,18 @@ class Sandbox(OdevFrameworkMixin, ABC):
         infra_items: list[tuple[Path, str]] = []
         mapping_lines: list[tuple[str, str]] = []
 
-        infra_items.extend((d, "RW") for d in agent_dirs)
-        infra_items.extend((f, "RW") for f in agent_files if f.exists())
+        throwaway = {*(agent_overlay_dirs or []), *(overlay_binds or [])}
+        infra_items.extend((d, "RW") for d in agent_dirs if d.exists())
+        infra_items.extend((d, "RO") for d in agent_ro_dirs or [] if d.exists())
+        infra_items.extend((d, "TEMP") for d in agent_overlay_dirs or [] if d.exists())
         if odoo_filestore and odoo_filestore.exists():
-            infra_items.append((odoo_filestore, "RW"))
+            infra_items.append((odoo_filestore, "TEMP"))
         if active_venv_path and active_venv_path.exists():
             infra_items.append((active_venv_path, "RO"))
 
         for src, dst, ro, primary in binds:
             if not primary:
-                mode = "RO" if ro else "RW"
+                mode = "TEMP" if src in throwaway else "RO" if ro else "RW"
                 if src == dst:
                     infra_items.append((src, mode))
                 else:
@@ -614,6 +798,7 @@ class Sandbox(OdevFrameworkMixin, ABC):
                     )
 
         console.print(f"\n{string.stylize('INFRASTRUCTURE & REFERENCE (System/Source/Config):', 'bold color.cyan')}")
+        console.print(" (TEMP: the agent's changes there are thrown away when the session ends)")
 
         # Deduplicate infra_items while preserving order
         seen_items = set()
@@ -666,13 +851,17 @@ class Sandbox(OdevFrameworkMixin, ABC):
         return True
 
     def _prepare_odev_config(self, playground: Path, host_home: Path) -> None:
-        """Create a sandboxed copy of the odev configuration."""
+        """Create a sandboxed copy of the odev configuration.
+
+        Not the MCP servers of every folder (`ai-mcp.json`, with their URLs and headers: each run
+        gets only its own, see `common.mcp`) nor the backups Odesk keeps of odev.cfg.
+        """
         config_dir = host_home / ".config" / "odev"
         if config_dir.exists():
             sandbox_config_dir = playground / ".config" / "odev"
             sandbox_config_dir.mkdir(parents=True, exist_ok=True)
             for f in config_dir.glob("*"):
-                if f.is_file():
+                if f.is_file() and f.name != SERVERS_FILE.name and not f.name.endswith(".bak"):
                     shutil.copy2(f, sandbox_config_dir / f.name)
 
     def _resolve_sandbox_dirs(self, sandbox_dirs: list[str]) -> list[tuple[Path, Path]]:
@@ -717,7 +906,7 @@ class Sandbox(OdevFrameworkMixin, ABC):
                     bind(self.odev.plugins_path),
                     # Resolve plugin symlink targets so Python can import them inside the sandbox.
                     *[bind(p) for p in self.odev.plugins_path.iterdir() if p.is_symlink()],
-                    *[bind(p, ro=False) for p in writable_infrastructure(self.odev)],
+                    *[bind(p) for p in shared_infrastructure(self.odev)],
                     bind(self.odev.home_path / "browsers"),
                     bind(sys.prefix),
                 ],
@@ -728,13 +917,19 @@ class Sandbox(OdevFrameworkMixin, ABC):
             p.resolve() for p in self.odev.plugins_path.iterdir() if p.is_symlink()
         }
         binds = open_code_inside_workspaces(binds, code)
+        binds.extend((git_dir, git_dir, False, False) for git_dir in worktree_git_dirs(binds))
 
         # Sort binds by destination path length (ascending) to ensure parents are mounted before children.
         # For same length (e.g. same path), we ensure RW (ro=False) comes after RO (ro=True)
         # so that the RW mount wins in bwrap.
         binds.sort(key=lambda b: (len(b[1].parts), not b[2]))
 
-        return {"binds": binds, "active_venv_path": self._resolve_active_venv(database, version)}
+        shared = {p.resolve() for p in shared_infrastructure(self.odev)}
+        return {
+            "binds": binds,
+            "overlay_binds": [src for src, _dst, ro, primary in binds if ro and not primary and src in shared],
+            "active_venv_path": self._resolve_active_venv(database, version),
+        }
 
     def _resolve_active_venv(self, database: str | None, version: str | None) -> Path | None:
         """Return the active virtualenv path (used to prepend $PATH), or None."""
@@ -760,25 +955,21 @@ class Sandbox(OdevFrameworkMixin, ABC):
         all_candidate_paths: list[str],
         host_home: Path,
     ) -> None:
-        """Create a sanitized agent configuration inside the sandbox playground."""
-        relevant_dirs = self.handler.get_config_dirs()
-        persistent_dirs = self.handler.get_persistent_dirs()
+        """Give the agent a copy of its configuration in its temporary home.
 
-        for rel_dir in relevant_dirs:
-            is_persistent = rel_dir in persistent_dirs
-            target_dir = (host_home / rel_dir) if is_persistent else (playground / rel_dir)
-            # A persistent dir is the host's own, absent until the agent has run once
-            # outside of odev - which never happens when a wrapper shadows its name.
-            target_dir.mkdir(parents=True, exist_ok=True)
-            self._copy_agent_credentials(target_dir, rel_dir, is_persistent, host_home)
-
-        # Copy global CLI config file (e.g. ~/.claude.json)
-        if gcn := self.handler.get_global_config_name():
-            is_covered = any(gcn == pd or gcn.startswith(pd + "/") for pd in persistent_dirs)
-            if not is_covered:
-                src = host_home / gcn
-                if src.exists():
-                    shutil.copy2(src, playground / gcn)
+        Never the host's own: hooks, plugins, MCP servers or trusted folders written there
+        would run the next time the agent is started outside the sandbox. What the agent
+        changes in its copy is thrown away with the home, but a login it renewed (see
+        :meth:`_write_back_logins`). Its conversations are bound apart (`get_session_dirs`).
+        """
+        for rel_dir in self.handler.get_config_dirs():
+            copy_config_tree(host_home / rel_dir, playground / rel_dir)
+        for rel_file in self.handler.get_config_files():
+            source = host_home / rel_file
+            if source.is_file() and not source.is_symlink():
+                with contextlib.suppress(OSError):
+                    shutil.copy2(source, playground / rel_file)
+        self._login_copies = {rel: read_login(playground / rel) for rel in self.handler.get_login_files()}
 
         trusted_paths = [str(host_home), "/knowledge", str(self.odev.home_path / "worktrees"), "/upgrade"]
         # Plain paths: the former "src:dst" form is gone, and filtering on ":" trusted none of
@@ -786,30 +977,33 @@ class Sandbox(OdevFrameworkMixin, ABC):
         trusted_paths.extend(d for d in all_candidate_paths if d not in trusted_paths)
 
         if rel_dir := self.handler.get_agent_config_rel_path():
-            is_persistent = rel_dir in persistent_dirs
-            target_dir = (host_home / rel_dir) if is_persistent else (playground / rel_dir)
-            # A persistent dir is the host's own, absent until the agent has run once
-            # outside of odev - which never happens when a wrapper shadows its name.
+            target_dir = playground / rel_dir
             target_dir.mkdir(parents=True, exist_ok=True)
-
             self.handler.inject_trust(target_dir, trusted_paths)
             self.handler.cleanup_junk(target_dir)
 
-    def _copy_agent_credentials(
-        self,
-        target_dir: Path,
-        rel_dir: str,
-        is_persistent: bool,
-        host_home: Path,
-    ) -> None:
-        """Copy credentials from host to playground if not persistent."""
-        if is_persistent:
-            return
-        creds_files = self.handler.get_creds_files()
-        for cf in creds_files:
-            hcf = host_home / rel_dir / cf
-            if hcf.exists():
-                shutil.copy2(hcf, target_dir / cf)
+    def _follow_logins(self, playground: Path, host_home: Path) -> None:
+        """Keep the agent's login in step with the host's while it runs (see :class:`LoginSync`).
+
+        Called just before the agent starts. A closed terminal sends SIGHUP, which would end odev
+        on the spot: it is turned into an interrupt, so that :meth:`_after_session` still runs.
+        """
+        self._login_sync = LoginSync(playground, host_home, getattr(self, "_login_copies", {}))
+        self._login_sync.start()
+        with contextlib.suppress(ValueError):  # not the main thread: signals are not ours to handle
+            signal.signal(signal.SIGHUP, _interrupt)
+
+    def _write_back_logins(self, playground: Path, host_home: Path) -> None:
+        """Save on the host the login files the agent renewed in its copy since the last look.
+
+        Only a regular file, read without following links, small and holding JSON, and only
+        when it changed since it was last in step: a login renewed meanwhile by another
+        session is not overwritten by an older one.
+        """
+        sync = getattr(self, "_login_sync", None) or LoginSync(
+            playground, host_home, getattr(self, "_login_copies", {})
+        )
+        sync.stop()
 
     @staticmethod
     def _cleanup_paths(paths: list[Path]) -> None:
@@ -819,16 +1013,7 @@ class Sandbox(OdevFrameworkMixin, ABC):
                 shutil.rmtree(path_to_clean)
 
     def _end_pg(self, spec: ExecutionSpec) -> None:
-        """Keep the session's database when asked to, then stop the ephemeral cluster.
-
-        Reached only when the run ends through odev (the agent exited, failed or was
-        interrupted): a session killed outright leaves nothing to keep.
-        """
-        if spec.keep_db is not None and spec.pg_process is not None:
-            try:
-                spec.keep_db()
-            except Exception as e:  # noqa: BLE001 - the cluster must still be stopped, whatever the dump died of
-                logger.warning(f"Could not keep the database of the session: {e}")
+        """Stop the ephemeral cluster: the session's database goes with it."""
         self._terminate_pg(spec.pg_process)
 
     @staticmethod

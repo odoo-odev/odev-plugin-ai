@@ -12,10 +12,11 @@ from odev.common.logging import logging
 from odev.common.mixins.framework import OdevFrameworkMixin
 
 from .agents_md import SANDBOX_PATH, sandbox_md_ready
+from .clipboard_relay import ClipboardRelay, detect_asker, host_clipboard_readable
 from .editor import PromptEditingAbortedError, edit_prompt
 from .handlers import get_agent_handler
 from .mcp import McpSetup, load_folder_servers
-from .netproxy import NetSession, detect_github_org
+from .netproxy import NetSession, detect_github_org, valid_grant
 from .postgres import PostgresSandbox
 from .sandbox import ExecutionSpec, get_sandbox
 from .skills import extra_skill_repositories, skills_clone_path
@@ -45,6 +46,22 @@ def odoo_filestore_path(host_home: Path, database: str | None) -> Path | None:
     return host_home / ".local" / "share" / "Odoo" / "filestore" / database
 
 
+INHERITED_ENV = frozenset({"TERM", "COLORTERM", "TERM_PROGRAM", "TZ", "NO_COLOR", "FORCE_COLOR", "LANGUAGE"})
+"""Variables of the user's environment the agent gets as they are: how the terminal looks, nothing secret."""
+
+INHERITED_ENV_PREFIXES = ("LC_", "ANTHROPIC_", "CLAUDE_", "GEMINI_", "COPILOT_", "OPENCODE_")
+"""Families of variables the agent gets too: the locale, and the settings and keys of the agents themselves."""
+
+
+def inherited_env(environ) -> dict[str, str]:
+    """Return what the agent keeps of the user's environment; everything else is left out.
+
+    The sandbox starts from an empty environment: exported cloud keys, database passwords or
+    tokens (AWS_*, PGPASSWORD, VAULT_TOKEN…) never reach the agent, nor whatever it runs.
+    """
+    return {k: v for k, v in environ.items() if k in INHERITED_ENV or k.startswith(INHERITED_ENV_PREFIXES)}
+
+
 class AgentCLI(OdevFrameworkMixin):
     """An execution wrapper for CLI AI agents (claude, agy, copilot).
 
@@ -61,6 +78,8 @@ class AgentCLI(OdevFrameworkMixin):
         edit: bool = False,
         profile: str | None = None,
         settings: Path | None = None,
+        untrusted_prompt: bool = False,
+        plan_first: bool = False,
     ):
         super().__init__()
         host_home = Path.home().resolve()
@@ -72,7 +91,12 @@ class AgentCLI(OdevFrameworkMixin):
         self.headless = headless
         self.yolo = yolo or headless
         self.edit = edit and not headless
+        # The folder Odesk relays pasted images through (see `common.clipboard`), if any.
+        self.clipboard: Path | None = None
         self.profile = profile
+        # The prompt carries content written by others (a pasted task): no write to GitHub, and
+        # no command the agent runs unasked.
+        self.untrusted_prompt = untrusted_prompt
 
         if edit and headless:
             # Nothing to open an editor on, and nobody to close it: --headless exists to
@@ -80,6 +104,10 @@ class AgentCLI(OdevFrameworkMixin):
             logger.warning("Ignoring --edit: there is no terminal to edit the prompt in when running headless.")
         self.handler = get_agent_handler(cli, host_home, Odev())
         self.handler.settings_file = settings
+        self.handler.untrusted_prompt = untrusted_prompt
+        if plan_first and not self.handler.plans:
+            logger.warning(f"{cli} cannot be started on a plan: --plan is ignored, the session starts as usual.")
+        self.handler.plan_first = plan_first and self.handler.plans
         self.sandbox = get_sandbox(
             cli=cli,
             handler=self.handler,
@@ -88,47 +116,45 @@ class AgentCLI(OdevFrameworkMixin):
             headless=headless,
         )
 
-    def _get_agent_setup(
+    def _get_agent_setup(  # noqa: PLR0913 - the run's context, all of it used
         self,
         prompt: str | None,
         resume: str | None,
         all_candidate_paths: list[str],
         host_home: Path,
+        cwd: str,
         mcp_server_names: tuple[str, ...] = (),
-    ) -> tuple[list[str], list[Path], list[Path]]:
-        """Determine agent-specific command, directories, and files to mount."""
-        agent_dirs = [
-            host_home / ".cache",
-            host_home / ".config" / "rtk",
-            host_home / ".claude",
+    ) -> tuple[list[str], dict[str, list[Path]]]:
+        """Return the agent's command, and the folders of the home it sees, by how it sees them.
+
+        ``rw``: where it keeps its conversations, plain data. ``ro``: what it reads only, the
+        instructions and skills the host's agents trust. ``overlay``: caches and toolchains it
+        may change in a throwaway layer, as shells and tools on the host run what they hold.
+        Its config folders are none of them: it gets a copy (see `Sandbox._prepare_agent_config`).
+        """
+        ro = [
             host_home / ".agents",
-            host_home / ".antigravity",
             # Skills are symlinked into the agents' config dirs from these clones: mount the
             # built-in repository and every extra one configured, or their links break inside.
+            # Read-only: odev runs git in them on the host.
             skills_clone_path(self.odev),
             *(skills_clone_path(self.odev, repo) for repo in extra_skill_repositories(self.odev.config)),
         ]
-        # ~/.gitconfig is not one of them: git on the host runs what it names (core.sshCommand,
+        overlay = [
+            host_home / ".cache",
+            host_home / ".config" / "rtk",
+            # Node.js managers: new shells on the host source what they hold.
+            *(host_home / d for d in (".nvm", ".n", ".asdf") if (host_home / d).exists()),
+        ]
+        rw = [host_home / d for d in self.handler.get_session_dirs(cwd)]
+        # ~/.gitconfig is not among them: git on the host runs what it names (core.sshCommand,
         # core.pager, aliases…), so the sandbox reads it only (see the sandbox backends).
-        agent_files: list[Path] = []
 
-        agent_dirs.extend(host_home / d for d in self.handler.get_config_dirs())
-        agent_files.extend(host_home / f for f in self.handler.get_config_files())
-
-        # Node.js managers (NVM, n, asdf)
-        for node_dir in [".nvm", ".n", ".asdf"]:
-            p = host_home / node_dir
-            if p.exists():
-                agent_dirs.append(p)
-
+        # The current directory's `.env` is not mounted on its own: in a working folder the agent
+        # already sees it, scanned with the folder; outside one it would be handed unscanned.
         # Claude reads its --settings file from inside the sandbox, at the same path.
         if self.handler.settings_file:
-            agent_files.append(self.handler.settings_file)
-
-        # Include .env if it exists in the current directory
-        env_file = Path.cwd() / ".env"
-        if env_file.exists():
-            agent_files.append(env_file)
+            ro.append(self.handler.settings_file)
 
         self.handler.prepare_login(self.console, self.config.ai, self.headless)
         agent_cmd = self.handler.get_command(
@@ -140,12 +166,14 @@ class AgentCLI(OdevFrameworkMixin):
             yolo=self.yolo,
             mcp_server_names=mcp_server_names,
         )
-
-        # Deduplicate directories and files while preserving order
-        unique_dirs = list(dict.fromkeys(agent_dirs))
-        unique_files = list(dict.fromkeys(agent_files))
-
-        return agent_cmd, unique_dirs, unique_files
+        for d in rw:
+            # Bound from the host: a folder that is not there yet is made, or nothing is kept.
+            d.mkdir(parents=True, exist_ok=True)
+        return agent_cmd, {
+            "rw": list(dict.fromkeys(rw)),
+            "ro": list(dict.fromkeys(ro)),
+            "overlay": list(dict.fromkeys(overlay)),
+        }
 
     def _build_env(
         self,
@@ -157,6 +185,7 @@ class AgentCLI(OdevFrameworkMixin):
         env: dict[str, str] = {
             "HOME": str(host_home),
             "USER": host_home.name,
+            "LOGNAME": host_home.name,
             "SHELL": "/bin/bash",
             "LANG": os.environ.get("LANG", "en_US.UTF-8"),
             "PYTHONPATH": str(self.odev.path),
@@ -166,6 +195,7 @@ class AgentCLI(OdevFrameworkMixin):
             "ODEV_NON_INTERACTIVE": "1",
             "AI_SANDBOX": "1",
         }
+        env.update(inherited_env(os.environ))
         if database:
             env["PGDATABASE"] = database
         if (host_home / ".rustup").is_dir():
@@ -177,7 +207,10 @@ class AgentCLI(OdevFrameworkMixin):
 
     def _build_sandbox_path(self, active_venv_path: Path | None, host_home: Path) -> str:
         """Compose the PATH used inside the sandbox so the agent finds tools."""
-        items = [str(Path(sys.prefix) / "bin")]
+        # First: the clipboard stand-ins win over a real xclip, which has no display to reach.
+        clipboard = getattr(self, "clipboard", None)
+        items = [str(clipboard / "bin")] if clipboard else []
+        items.append(str(Path(sys.prefix) / "bin"))
         if active_venv_path:
             items.append(str(active_venv_path / "bin"))
 
@@ -223,7 +256,6 @@ class AgentCLI(OdevFrameworkMixin):
         resume: str | None = None,
         ephemeral_pg: bool = True,
         cwd: str | None = None,
-        keep_db: str | None = None,
     ) -> bool:
         """Run the AI agent within the platform-appropriate sandbox.
 
@@ -233,9 +265,6 @@ class AgentCLI(OdevFrameworkMixin):
         the command's are allowed without the agent asking first. Each definition carries its own environment: a stdio MCP
         server inherits only an allowlist from the agent, so the sandbox secrets do not
         reach it.
-
-        ``keep_db`` names the host database the session's one is saved to when the session ends
-        (see `PostgresSandbox.keep_database`); it needs ``database`` and the ephemeral cluster.
 
         ``extra_ro_bind_dirs`` are mounted readable but not writable, for source the
         agent is meant to consult rather than edit.
@@ -312,13 +341,16 @@ class AgentCLI(OdevFrameworkMixin):
                 # Whatever happens before the agent ends (an error, Ctrl+C at a prompt): the proxy,
                 # its sockets and its folders must not outlive the run.
                 stop.callback(self._end_net_session, net)
+            relay = self._start_clipboard_relay(stop)
+            if relay:
+                final_binds.append((relay.folder, relay.folder, True, False))
 
             prompt, system_prompt_args = self._hand_environment_note(
                 prompt, net, playground, final_binds, database, cwd, host_home
             )
 
-            agent_cmd, agent_dirs, agent_files = self._get_agent_setup(
-                prompt, resume, all_candidate_paths, host_home, command_servers
+            agent_cmd, agent_mounts = self._get_agent_setup(
+                prompt, resume, all_candidate_paths, host_home, cwd, command_servers
             )
 
             if not agent_cmd:
@@ -336,6 +368,13 @@ class AgentCLI(OdevFrameworkMixin):
                 env.update(net.env(export_github_token=self.handler.exports_github_token))
                 agent_cmd = net.wrap(agent_cmd)
                 secrets = []
+            elif self.untrusted_prompt:
+                # Without the proxy, reads cannot be told from writes: the token is kept back.
+                logger.info(
+                    "The GitHub token is not handed to the agent: this run starts from pasted content, "
+                    "written by others, which could steer it into pushing or commenting on GitHub."
+                )
+                secrets = []
             else:
                 secrets = self._setup_github_token(cwd) if self.handler.exports_github_token else []
 
@@ -347,17 +386,14 @@ class AgentCLI(OdevFrameworkMixin):
                 pg_data_dir=pg_data_dir,
                 ephemeral=ephemeral_pg,
             )
-            keep = (
-                pg_sandbox.keeper(database, keep_db, proxy_dir)
-                if keep_db is not None and database and pg_process
-                else None
-            )
 
             spec = ExecutionSpec(
                 agent_cmd=agent_cmd,
                 final_binds=final_binds,
-                agent_dirs=agent_dirs,
-                agent_files=agent_files,
+                agent_dirs=agent_mounts["rw"],
+                agent_ro_dirs=agent_mounts["ro"],
+                agent_overlay_dirs=agent_mounts["overlay"],
+                overlay_binds=sandbox_data["overlay_binds"],
                 env=env,
                 secrets=secrets,
                 cwd=cwd,
@@ -368,7 +404,6 @@ class AgentCLI(OdevFrameworkMixin):
                 database=database,
                 db_user=db_user,
                 pg_process=pg_process,
-                keep_db=keep,
                 active_venv_path=active_venv_path,
                 odoo_filestore=odoo_filestore_path(host_home, database),
                 primary_dirs=[Path(d) for d in sandbox_dirs],
@@ -379,13 +414,46 @@ class AgentCLI(OdevFrameworkMixin):
 
             return self.sandbox.execute(spec)
 
+    def _start_clipboard_relay(self, stop: contextlib.ExitStack) -> ClipboardRelay | None:
+        """Relay the images pasted from a terminal, asked about on the host (see `common.clipboard_relay`).
+
+        Only on Linux, with a display the sandbox does not reach, and someone to ask: Odesk relays
+        its own pastes (``--clipboard``), and with `ai.display` on the agent reads the clipboard itself.
+        """
+        if self.clipboard is not None or self.headless or not sys.platform.startswith("linux"):
+            return None
+        if self.config.ai.display == "on" or not host_clipboard_readable():
+            return None
+        ask = detect_asker()
+        if ask is None:
+            logger.info("Pasted images will not reach the agent: install zenity to be asked about them.")
+            return None
+        folder = Path(tempfile.mkdtemp(prefix="odev-ai-clip-"))
+        stop.callback(shutil.rmtree, folder, ignore_errors=True)
+        stop.enter_context(PostgresSandbox.claim_dirs(folder))
+        relay = ClipboardRelay(folder.resolve(), f"The {self.cli} agent", ask)
+        relay.start()
+        stop.callback(relay.stop)
+        # The stand-ins come first on the sandbox's PATH (see `_build_sandbox_path`), for this run only.
+        self.clipboard = relay.folder
+        stop.callback(setattr, self, "clipboard", None)
+        return relay
+
     def _start_net_session(self, cwd: str) -> NetSession | None:
         """Start the proxy the sandbox reaches the internet through, when `ai.net_filter` is on or audit."""
-        mode = self.config.ai.net_filter
+        # `--net-filter` for this run, else the setting.
+        chosen = getattr(self, "net_filter", None)
+        mode = chosen or self.config.ai.net_filter
         if mode not in ("on", "audit"):
+            logger.warning(
+                "The network filter is off: the agent reaches any site, and the services of your machine and of "
+                "your network (databases, routers, printers). Turn it back on with `odev config ai.net_filter on`."
+            )
             return None
-        if not sys.platform.startswith("linux"):
-            logger.warning("ai.net_filter is only supported on Linux for now: the sandbox keeps the network.")
+        if not sys.platform.startswith(("linux", "darwin")):
+            # On by default: only a filter the user asked for is worth a warning where it cannot run.
+            if chosen or self.config.ai.get("net_filter", None):
+                logger.warning("ai.net_filter is only supported on Linux and macOS: the sandbox keeps the network.")
             return None
         repo_path = getattr(getattr(self.config, "odev", None), "repo_path", None)
         cwd_org = detect_github_org(cwd, repo_path=repo_path)
@@ -400,11 +468,15 @@ class AgentCLI(OdevFrameworkMixin):
             deny=self.config.ai.net_patterns("deny", profile),
             github_token=token,
             github_token_for_org=token_for_org,
+            github_home_org=cwd_org,
+            github_read_only=self.untrusted_prompt,
             cwd=cwd,
-            on_always=lambda host: self.config.ai.add_net_allow(host, profile),
+            on_always=lambda host: valid_grant(host) and self.config.ai.add_net_allow(host, profile),
             on_remove_always=lambda host: self.config.ai.remove_net_allow(host, profile),
             audit=audit,
             interactive=not self.headless,
+            # macOS has no network namespace: the sandbox reaches the proxy on the host's loopback.
+            loopback=sys.platform == "darwin",
         )
         scope_label = f"org {cwd_org}" if cwd_org else (f"profile {profile}" if profile else "")
         kept = self._kept_github_tokens_label(token, org_tokens)
@@ -534,6 +606,11 @@ class AgentCLI(OdevFrameworkMixin):
                 "session ends. Never save there anything the user is meant to keep (a module, an "
                 "archive, an export, a report), even under a path that looks permanent such as "
                 "~/odoo/custom-addons."
+            )
+            lines.append(
+                "odev's shared worktrees and virtualenvs, the Odoo sources and ~/.cache keep your changes "
+                "for this session only (or are read-only): never leave work there. Your agent settings "
+                "are a copy, dropped at the end as well."
             )
         if cwd_kept or others:
             lines.append(
@@ -763,6 +840,35 @@ class AgentCLI(OdevFrameworkMixin):
             return False
         return result.returncode != 0 and "HTTP 401" in result.stderr
 
+    def _gh_login_token(self) -> str | None:
+        """The token of the user's own `gh` login, when there is one and the user agreed to lend it."""
+        choice = self.config.ai.use_gh_login
+        if choice == "no" or (choice == "ask" and (self.headless or self.console.bypass_prompt)):
+            return None
+        try:
+            result = subprocess.run(
+                ["gh", "auth", "token"],  # noqa: S607 - only called once gh was found on PATH
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        token = result.stdout.strip()
+        if result.returncode != 0 or not token or self._github_token_malformed(token):
+            return None
+        if choice == "ask":
+            logger.info(
+                """You are logged in to GitHub with `gh`. The agent can use that login to open pull
+                requests, but it reaches every repository your account can, not only this one's.
+                A token made for the agent is safer: answer no and odev offers to store one."""
+            )
+            choice = "yes" if self.console.confirm("Let the AI agent use your GitHub login?", default=False) else "no"
+            self.config.ai.use_gh_login = choice
+            logger.info("Kept for the next sessions; change it with `odev config ai.use_gh_login ask`.")
+        return token if choice == "yes" else None
+
     def _get_github_token(self, org: str | None = None) -> str | None:
         """Find a GitHub token already set up (by org, profile or default), or offer to configure one."""
         scope = f"api:{org}" if org else self._github_scope
@@ -778,21 +884,11 @@ class AgentCLI(OdevFrameworkMixin):
             except Exception as e:  # noqa: BLE001 - the secret store may raise anything, the token is optional
                 logger.debug(f"Could not retrieve GitHub secret: {e}")
 
-        # Already logged in with `gh auth login`: nothing to ask, whatever the folder's org
-        # (found from its git origin, not chosen). A profile may be another account: it has
-        # its own token, asked for below.
-        with contextlib.suppress(OSError, subprocess.SubprocessError):
-            if self.profile:
-                raise OSError("a profile does not borrow gh's own login")
-            result = subprocess.run(
-                ["gh", "auth", "token"],  # noqa: S607 - found on PATH just above
-                capture_output=True,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            if result.returncode == 0 and (token := result.stdout.strip()) and not self._github_token_malformed(token):
-                return token
+        # Already logged in with `gh auth login`: that login usually reaches every repository of
+        # the account, so it is lent only once the user said yes. A profile may be another
+        # account: it has its own token, asked for below.
+        if not self.profile and (token := self._gh_login_token()):
+            return token
 
         if self.headless or self.console.bypass_prompt or self.config.ai.offer_github_access == "never":
             return None

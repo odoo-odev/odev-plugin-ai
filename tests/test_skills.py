@@ -544,6 +544,36 @@ def test_version_skills_are_announced(monkeypatch: pytest.MonkeyPatch, tmp_path:
     assert messages == ["Adding the skills of Odoo 20.0: odoo-git"]
 
 
+def test_a_skill_name_that_is_a_path_is_skipped(tmp_path: Path) -> None:
+    """A declared name becomes a link in the agents' folders: `../x` would put it elsewhere (audit H4)."""
+    for folder, name in (("evil", "../../.bashrc"), ("slash", "a/b"), ("good", "good-skill")):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "SKILL.md").write_text(f"---\nname: {name}\n---\n")
+    assert list(_skills_in(tmp_path, set())) == ["good-skill"]
+
+
+def test_git_on_a_skills_clone_runs_none_of_its_commands(tmp_path: Path) -> None:
+    """A hook planted in a clone must not run when odev refreshes it on the host (audit C5)."""
+    import subprocess  # noqa: PLC0415
+
+    from odev.plugins.odev_plugin_ai.common import skills  # noqa: PLC0415
+
+    def git(*args: str) -> None:
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)  # noqa: S603, S607
+
+    git("init", "-q")
+    marker = tmp_path / "ran"
+    hook = tmp_path / ".git/hooks/pre-commit"
+    hook.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    hook.chmod(0o755)
+    with skills._safe_git_env():
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x")
+    assert not marker.exists()
+    # The environment is back as it was: the same commit runs the hook.
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "y")
+    assert marker.exists()
+
+
 def test_extra_repository_gets_its_own_branch(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """`skills.repositories` picks the branch of an extra repository as of the built-in one."""
     from odev.plugins.odev_plugin_ai.common import skills as module  # noqa: PLC0415

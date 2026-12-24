@@ -21,12 +21,17 @@ from odev.common.logging import logging
 
 from odev.plugins.odev_plugin_ai.common.handlers.base import WRAPPER_MAX_SIZE
 
+from . import seccomp
 from .base import (
     ExecutionSpec,
     Sandbox,
     collect_git_protection_binds,
     collect_protected_config_masks,
+    pre_commit_cache,
+    seed_pre_commit_home,
+    shielded_pre_commit_cache,
 )
+from .git_aftercare import protected_git_dirs
 
 
 logger = logging.getLogger(__name__)
@@ -127,6 +132,32 @@ def _check_bwrap_support() -> tuple[bool, str]:
 
 
 @functools.cache
+def _can_overlay(directory: Path) -> bool:
+    """Whether bwrap can lay a throwaway overlay on `directory` (bwrap 0.10+, a recent kernel)."""
+    try:
+        subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [  # noqa: S607 - found on PATH, as in _check_bwrap_support
+                "bwrap",
+                "--unshare-user",
+                "--ro-bind",
+                "/",
+                "/",
+                "--overlay-src",
+                str(directory),
+                "--tmp-overlay",
+                str(directory),
+                "true",
+            ],
+            capture_output=True,
+            check=True,
+            timeout=5,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
+        return False
+    return True
+
+
+@functools.cache
 def _can_disable_userns() -> bool:
     """Whether this bwrap (0.8+) can stop the sandbox from creating user namespaces of its own.
 
@@ -159,22 +190,23 @@ class BwrapSandbox(Sandbox):
     # --- profile / argv builders --------------------------------------------
 
     def _add_runtime_binds(self, cmd: list[str]) -> None:
-        """Bind only necessary runtime sockets (IDE IPC, Display servers) to the sandbox."""
+        """Bind the runtime folder, and the display's sockets when `ai.display` is on."""
         uid = os.getuid()
         runtime_dir = Path(f"/run/user/{uid}")
         host_home = Path.home().resolve()
         if runtime_dir.exists():
             cmd.extend(["--dir", str(runtime_dir)])
-            for socket in runtime_dir.glob("vscode-*.sock"):
-                cmd.extend(["--bind-try", str(socket), str(socket)])
-            for socket in runtime_dir.glob("antigravity-*.sock"):
-                cmd.extend(["--bind-try", str(socket), str(socket)])
-            for socket in runtime_dir.glob("cursor-*.sock"):
-                cmd.extend(["--bind-try", str(socket), str(socket)])
-
-            # Bind Wayland display socket if available
+        # No editor's sockets (VS Code, Cursor...): they drive the editor running on the host,
+        # which opens, installs and runs what it is told, outside the sandbox. Nor, unless
+        # `ai.display` asks for it, the display: a program reaching it reads and writes the
+        # clipboard, sees the screen and types into the user's windows. Browsers run headless.
+        if not self._display_allowed():
+            return
+        if runtime_dir.exists():
             wayland_display = os.environ.get("WAYLAND_DISPLAY")
-            if wayland_display:
+            # A socket name only: a path (`../bus`, `/run/user/1000/gnupg/...`) would bind another
+            # of the user's sockets, the D-Bus session or odev's own approval socket among them.
+            if wayland_display and Path(wayland_display).name == wayland_display and wayland_display != "..":
                 wayland_socket = runtime_dir / wayland_display
                 if wayland_socket.exists():
                     cmd.extend(["--bind-try", str(wayland_socket), str(wayland_socket)])
@@ -198,8 +230,36 @@ class BwrapSandbox(Sandbox):
                     cmd.extend(["--ro-bind-try", str(xauth_path), str(xauth_path)])
                     cmd.extend(["--setenv", "XAUTHORITY", str(xauth_path)])
 
-    def _add_system_binds(
-        self, cmd: list[str], host_home: Path, sandbox_tmp: Path, cwd: str, odoo_filestore: Path | None = None
+    def _display_allowed(self) -> bool:
+        """Whether `ai.display` lets the sandbox reach the user's display (off unless set)."""
+        return self.odev is not None and self.odev.config.ai.display == "on"
+
+    @staticmethod
+    def _shield_pre_commit_cache(cmd: list[str], writable: list[Path], host_home: Path, sandbox_tmp: Path) -> None:
+        """Give the sandbox a throwaway copy of the host's pre-commit cache (see `pre_commit_cache`).
+
+        An overlay on a memory-backed layer: the sandbox sees every environment already
+        installed and adds or changes what it wants, gone when it ends. Without overlays (an
+        older bwrap), the cache is read-only and pre-commit installs into the guest's /tmp.
+        """
+        cache = shielded_pre_commit_cache(host_home, writable)
+        if cache is None:
+            return
+        if _can_overlay(cache):
+            cmd.extend(["--overlay-src", str(cache), "--tmp-overlay", str(cache)])
+            return
+        seed_pre_commit_home(cache, sandbox_tmp / "pre-commit")
+        guest_home = "/tmp/pre-commit"  # noqa: S108 - sandbox_tmp, as the guest sees it
+        cmd.extend(["--ro-bind", str(cache), str(cache), "--setenv", "PRE_COMMIT_HOME", guest_home])
+
+    def _add_system_binds(  # noqa: PLR0913 - the parts of the spec the system binds depend on
+        self,
+        cmd: list[str],
+        host_home: Path,
+        sandbox_tmp: Path,
+        cwd: str,
+        odoo_filestore: Path | None = None,
+        filtered: bool = False,
     ) -> None:
         """Add standard system and network-related binds to the command.
 
@@ -241,11 +301,14 @@ class BwrapSandbox(Sandbox):
         self._add_runtime_binds(cmd)
         if not chrome_bound:
             cmd.extend(["--ro-bind-try", "/opt/google/chrome", "/opt/google/chrome"])
+        # Name resolution: never the folder of systemd-resolved, whose socket answers lookups
+        # whatever the network namespace, a way out the proxy would not see. With the proxy,
+        # nothing (it resolves the names itself); without it, the resolver's file alone.
+        resolv_conf = Path("/etc/resolv.conf").resolve()
+        if not filtered and resolv_conf.is_file():
+            cmd.extend(["--ro-bind", str(resolv_conf), "/etc/resolv.conf"])
         cmd.extend(
             [
-                "--ro-bind-try",
-                "/run/systemd/resolve",
-                "/run/systemd/resolve",
                 "--ro-bind",
                 "/etc/hosts",
                 "/etc/hosts",
@@ -276,9 +339,6 @@ class BwrapSandbox(Sandbox):
                 "--ro-bind-try",
                 str(host_home / ".local/share/fonts"),
                 str(host_home / ".local/share/fonts"),
-                "--symlink",
-                "../run/systemd/resolve/stub-resolv.conf",
-                "/etc/resolv.conf",
                 "--ro-bind",
                 "/usr",
                 "/usr",
@@ -303,7 +363,7 @@ class BwrapSandbox(Sandbox):
                 "/tmp",  # noqa: S108 - the guest's /tmp, bound from sandbox_tmp
             ]
         )
-        if "DISPLAY" in os.environ:
+        if "DISPLAY" in os.environ and self._display_allowed():
             cmd.extend(["--bind-try", "/tmp/.X11-unix", "/tmp/.X11-unix"])  # noqa: S108 - the X socket, as the host has it
         cmd.extend(
             [
@@ -352,11 +412,15 @@ class BwrapSandbox(Sandbox):
             ]
         )
 
-        # Only the approved database's filestore is exposed, and read-write so Odoo
-        # can still serve and store that database's attachments. Everything else
-        # under the Odoo data_dir stays ephemeral in the playground.
-        if odoo_filestore is not None:
-            cmd.extend(["--bind-try", str(odoo_filestore), str(odoo_filestore)])
+        # Only the approved database's filestore is exposed, the live one of the host: the
+        # agent works on a copy of the database, so what it adds or deletes there goes to a
+        # throwaway layer (read-only where bwrap cannot lay one: attachments are read, not
+        # added). Everything else under the Odoo data_dir stays ephemeral in the playground.
+        if odoo_filestore is not None and odoo_filestore.is_dir():
+            if _can_overlay(odoo_filestore):
+                cmd.extend(["--overlay-src", str(odoo_filestore), "--tmp-overlay", str(odoo_filestore)])
+            else:
+                cmd.extend(["--ro-bind", str(odoo_filestore), str(odoo_filestore)])
 
     def _add_agent_install_binds(self, cmd: list[str], executable: str, host_home: Path) -> None:
         """Expose the installation of the agent program, when the sandbox does not already."""
@@ -364,16 +428,37 @@ class BwrapSandbox(Sandbox):
             logger.debug(f"Binding the installation of {self.cli} at {path}")
             cmd.extend(["--ro-bind-try", str(path), str(path)])
 
-    def _apply_final_bindings(  # noqa: PLR0913 - carries the full bind context, like its siblings
-        self,
-        cmd: list[str],
-        agent_dirs: list[Path],
-        agent_files: list[Path],
-        final_binds: list[tuple[Path, Path, bool, bool]],
-        host_home: Path,
-        playground: Path,
-    ) -> None:
-        """Apply all final agent-specific and workspace bindings."""
+    def _apply_home_binds(self, cmd: list[str], spec: ExecutionSpec, host_home: Path, ensure_dst) -> None:
+        """Mount the agent's folders of the home: throwaway layers, read-only, then read-write."""
+        cache = host_home / ".cache"
+        for d in spec.agent_overlay_dirs:
+            if not d.is_dir():
+                continue
+            ensure_dst(d)
+            if _can_overlay(d):
+                cmd.extend(["--overlay-src", str(d), "--tmp-overlay", str(d)])
+            elif d != cache:
+                cmd.extend(["--ro-bind", str(d), str(d)])
+            # Without a throwaway layer, the cache stays the empty one of the temporary home:
+            # read-only, every tool writing to it would fail. pre-commit gets its own below.
+        if not (cache.is_dir() and _can_overlay(cache)):
+            if pre_commit := pre_commit_cache(host_home):
+                ensure_dst(pre_commit)
+            self._shield_pre_commit_cache(cmd, [cache], host_home, spec.sandbox_tmp)
+        for d in spec.agent_ro_dirs:
+            if d.is_dir():
+                ensure_dst(d)
+                cmd.extend(["--ro-bind", str(d), str(d)])
+            elif d.is_file():  # Claude's --settings file
+                ensure_dst(d, is_dir=False)
+                cmd.extend(["--ro-bind", str(d), str(d)])
+        for d in spec.agent_dirs:
+            ensure_dst(d)
+            cmd.extend(["--bind-try", str(d), str(d)])
+
+    def _apply_final_bindings(self, cmd: list[str], spec: ExecutionSpec, host_home: Path) -> None:
+        """Apply the agent's folders of the home, then the workspace and infrastructure binds."""
+        playground = spec.playground
 
         def ensure_dst(dst, is_dir=True):
             try:
@@ -388,25 +473,25 @@ class BwrapSandbox(Sandbox):
             except Exception as e:  # noqa: BLE001 - bwrap creates what it can, a missing bind point is its problem
                 logger.debug(f"Could not pre-create destination path for {dst}: {e}")
 
-        for d in agent_dirs:
-            ensure_dst(d, is_dir=True)
-            cmd.extend(["--bind-try", str(d), str(d)])
-        for f in agent_files:
-            if f.exists():
-                ensure_dst(f, is_dir=False)
-                cmd.extend(["--bind-try", str(f), str(f)])
+        self._apply_home_binds(cmd, spec, host_home, ensure_dst)
 
-        for src, dst, ro, _is_primary in final_binds:
+        overlays = set(spec.overlay_binds)
+        for src, dst, ro, _is_primary in spec.final_binds:
             ensure_dst(dst, is_dir=src.is_dir())
-            cmd.extend(["--ro-bind-try" if ro else "--bind-try", str(src), str(dst)])
+            if ro and src in overlays and src.is_dir() and _can_overlay(src):
+                cmd.extend(["--overlay-src", str(src), "--tmp-overlay", str(dst)])
+            else:
+                cmd.extend(["--ro-bind-try" if ro else "--bind-try", str(src), str(dst)])
 
         # Layer .git protection on top of all writable workspace binds so hooks and
         # repository configs cannot be altered to execute code outside the sandbox.
-        for src, dst, ro in collect_git_protection_binds(final_binds):
+        protection = collect_git_protection_binds(spec.final_binds)
+        for src, dst, ro in protection:
             cmd.extend(["--ro-bind-try" if ro else "--bind-try", str(src), str(dst)])
+        self._git_protected = protected_git_dirs(protection)
 
         # Mask Odesk's own config/storage if any writable bind would expose it.
-        for masked_dst in collect_protected_config_masks(final_binds, host_home):
+        for masked_dst in collect_protected_config_masks(spec.final_binds, host_home):
             cmd.extend(["--tmpfs", str(masked_dst)])
 
     def _add_postgres_socket_binds(self, cmd: list[str], proxy_dir: Path) -> None:
@@ -496,7 +581,9 @@ class BwrapSandbox(Sandbox):
                     top_dirs.add(td)
 
         self._prepare_odev_config(spec.playground, host_home)
-        self._add_system_binds(cmd, host_home, spec.sandbox_tmp, spec.cwd, spec.odoo_filestore)
+        self._add_system_binds(
+            cmd, host_home, spec.sandbox_tmp, spec.cwd, spec.odoo_filestore, filtered=spec.net is not None
+        )
         if spec.net is None:
             cmd.append("--share-net")
         else:
@@ -510,7 +597,7 @@ class BwrapSandbox(Sandbox):
             self._add_postgres_socket_binds(cmd, spec.proxy_dir)
 
         self._add_agent_install_binds(cmd, spec.agent_program or spec.agent_cmd[0], host_home)
-        self._apply_final_bindings(cmd, spec.agent_dirs, spec.agent_files, spec.final_binds, host_home, spec.playground)
+        self._apply_final_bindings(cmd, spec, host_home)
         self._prepare_agent_config(
             spec.playground,
             # The working folders only (read-write, primary): trusting a folder also turns on
@@ -524,7 +611,9 @@ class BwrapSandbox(Sandbox):
         if not self._display_sandbox_warning(
             binds=spec.final_binds,
             agent_dirs=spec.agent_dirs,
-            agent_files=spec.agent_files,
+            agent_ro_dirs=spec.agent_ro_dirs,
+            agent_overlay_dirs=spec.agent_overlay_dirs,
+            overlay_binds=spec.overlay_binds,
             database=spec.database,
             db_user=spec.db_user,
             ephemeral_pg=spec.pg_process is not None,
@@ -548,7 +637,10 @@ class BwrapSandbox(Sandbox):
             # To prevent secrets (like API keys) from appearing in process listings (ps),
             # we write the bwrap arguments to a temporary protected file and pass them
             # to bwrap via a file descriptor using shell redirection.
-            with tempfile.NamedTemporaryFile(mode="wb", prefix="odev-ai-args-", delete=True) as f:
+            with (
+                tempfile.NamedTemporaryFile(mode="wb", prefix="odev-ai-args-", delete=True) as f,
+                tempfile.NamedTemporaryFile(mode="wb", prefix="odev-ai-seccomp-", delete=True) as filter_file,
+            ):
                 os.chmod(f.name, 0o600)
                 # bwrap --args expects null-separated arguments.
                 # We ONLY put secrets in the FD to avoid "usage: bwrap" errors
@@ -560,12 +652,21 @@ class BwrapSandbox(Sandbox):
 
                 cmd_str = " ".join(shlex.quote(str(x)) for x in cmd[1:])
                 # We use FD 3 for the arguments.
-                full_cmd = f"bwrap --args 3 {cmd_str} 3<{shlex.quote(f.name)}"
+                # --clearenv first: the agent gets the environment built for it, not the user's.
+                head, redirects = "bwrap --clearenv", f" 3<{shlex.quote(f.name)}"
+                if seccomp.supported():
+                    # No typing into the user's terminal (see `seccomp`): bwrap reads the filter on FD 5.
+                    filter_file.write(seccomp.tty_injection_filter())
+                    filter_file.flush()
+                    head += " --seccomp 5"
+                    redirects += f" 5<{shlex.quote(filter_file.name)}"
+                full_cmd = f"{head} --args 3 {cmd_str}{redirects}"
                 if spec.net is not None:
                     # bwrap writes the sandbox's pid there: the proxy reads its listening ports.
                     full_cmd += f" 4>{shlex.quote(str(spec.net.info_file))}"
                 logger.debug(f"Running sandbox command: {full_cmd}")
 
+                self._follow_logins(spec.playground, host_home)
                 bash.run(full_cmd)
         except subprocess.CalledProcessError as error:
             returncode = error.returncode
@@ -577,12 +678,7 @@ class BwrapSandbox(Sandbox):
             logger.error(f"Failed to run {self.cli}: {e}")
             returncode = 1
         finally:
-            self._end_pg(spec)
-            try:
-                self._rescue_home_files(spec.playground, home_before)
-            except Exception as e:  # noqa: BLE001 - a failed rescue must not keep the cleanup below from running
-                logger.warning(f"Could not look for files left in the temporary home of the agent: {e}")
-            self._cleanup_paths([spec.playground, spec.sandbox_tmp, spec.proxy_dir, spec.pg_data_dir])
+            self._after_session(spec, host_home, home_before)
 
         return returncode == 0
 

@@ -184,3 +184,49 @@ def test_agent_role_gets_pgvector_in_new_databases(cluster: SimpleNamespace) -> 
         assert _psql(cluster, "SELECT 1 FROM pg_extension WHERE extname = 'vector'", database="probe_vector") == "1"
     finally:
         _psql(cluster, 'DROP DATABASE IF EXISTS "probe_vector"')
+
+
+# --- Nothing in the sandbox can log in as the superuser ----------------------------------------
+
+
+def _can_log_in(socket_dir: Path, sandbox: PostgresSandbox, user: str) -> bool:
+    """Return whether ``user`` may open a session on the cluster at ``socket_dir``."""
+    result = subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
+        [
+            sandbox._get_pg_bin("psql"),
+            "-h",
+            str(socket_dir),
+            "-p",
+            "5432",
+            "-U",
+            user,
+            "-d",
+            "postgres",
+            "-c",
+            "SELECT 1",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+@host_user_is_distinct
+def test_superuser_is_locked_before_the_agent_starts() -> None:
+    """The cluster trusts its socket, the sandbox's: a superuser login there could run host commands."""
+    sandbox = _sandbox()
+    if any(_resolved(sandbox, name) is None for name in ("initdb", "postgres", "psql")):
+        pytest.skip("PostgreSQL server binaries are not available")
+    data_dir = Path(tempfile.mkdtemp(prefix="odev-ai-pgdata-"))
+    socket_dir = Path(tempfile.mkdtemp(prefix="odev-ai-pg-"))
+    process = sandbox.setup(database=None, proxy_dir=socket_dir, pg_data_dir=data_dir)
+    try:
+        if process is None:
+            pytest.skip("the ephemeral PostgreSQL cluster did not start")
+        assert not _can_log_in(socket_dir, sandbox, _BOOTSTRAP_SUPERUSER)
+        assert _can_log_in(socket_dir, sandbox, HOST_USER)
+    finally:
+        if process is not None:
+            PostgresSandbox._stop(process)
+        shutil.rmtree(socket_dir, ignore_errors=True)
+        shutil.rmtree(data_dir, ignore_errors=True)

@@ -18,7 +18,7 @@ from odev.common import args
 from odev.common.commands import Command
 from odev.common.logging import logging
 
-from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report
+from odev.plugins.odev_plugin_ai.common.secret_scan import build_report, log_report, trusted_scan_roots
 
 
 logger = logging.getLogger(__name__)
@@ -46,14 +46,23 @@ class AIScanCommand(Command):
         default="text",
         choices=["text", "json"],
     )
+    mode = args.String(
+        aliases=["--mode"],
+        description="'default' scans trusted Odoo repos for uncommitted files only; 'uncommitted' does so for every git repo.",
+        default=None,
+        choices=["default", "uncommitted"],
+    )
 
     def run(self) -> None:
         as_json = self.args.format == "json"
         paths = [Path(path).expanduser().resolve() for path in self.args.paths or ["."]]
+        cfg_mode = getattr(getattr(getattr(self, "config", None), "ai", None), "scan_mode", "default")
+        mode = getattr(self.args, "mode", None) or (cfg_mode if cfg_mode in ("default", "uncommitted") else "default")
+        trusted = trusted_scan_roots(getattr(self, "odev", None))
 
         # Logs are written on stdout by odev: keep stdout for the report alone.
         with contextlib.redirect_stdout(sys.stderr) if as_json else contextlib.nullcontext():
-            report = build_report(paths)
+            report = build_report(paths, trusted=trusted, uncommitted_git=mode == "uncommitted")
             if not as_json:
                 self._print_text(report)
 

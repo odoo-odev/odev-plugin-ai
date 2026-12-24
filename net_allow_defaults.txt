@@ -8,14 +8,29 @@ claude.com
 *.claude.com
 # Claude Code's error logs: the conversation itself already goes to Anthropic.
 http-intake.logs.us5.datadoghq.com
+# odev's own command telemetry (Odoo-controlled endpoint): avoids prompts when the agent runs odev.
+odev-telemetry.odoo.com
+# GitHub: the hosts git, gh and the agents read from, not all of them (gist.github.com would take
+# files out). Its TLS is opened by the proxy, which asks before a write to another owner.
 github.com
-*.github.com
-*.githubusercontent.com
+api.github.com
+codeload.github.com
+uploads.github.com
+raw.githubusercontent.com
+objects.githubusercontent.com
+release-assets.githubusercontent.com
+avatars.githubusercontent.com
 githubcopilot.com
 *.githubcopilot.com
-*.googleapis.com
+# Gemini and Antigravity: the model, the coding assistant, the account (plan, settings) and the
+# sign-in. Not all of Google's APIs: Cloud Storage or Drive would let an agent send files out unasked.
+generativelanguage.googleapis.com
+cloudcode-pa.googleapis.com
+daily-cloudcode-pa.googleapis.com
+aicode.googleapis.com
+oauth2.googleapis.com
+www.googleapis.com
 *.gstatic.com
-*.googleusercontent.com
 pypi.org
 files.pythonhosted.org
 registry.npmjs.org
