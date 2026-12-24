@@ -16,7 +16,7 @@ from .editor import PromptEditingAbortedError, edit_prompt
 from .handlers import get_agent_handler
 from .mcp import McpSetup, load_folder_servers
 from .netproxy import NetSession, detect_github_org
-from .postgres import PostgresSandbox
+from .postgres import PostgresSandbox, session_dirs_root
 from .sandbox import ExecutionSpec, get_sandbox
 from .skills import extra_skill_repositories, skills_clone_path
 
@@ -255,10 +255,13 @@ class AgentCLI(OdevFrameworkMixin):
         PostgresSandbox.cleanup_orphans()
 
         host_home = Path.home().resolve()
-        playground = Path(tempfile.mkdtemp(prefix=f"odev-ai-{self.cli}-"))
-        sandbox_tmp = Path(tempfile.mkdtemp(prefix=f"odev-ai-tmp-{self.cli}-"))
+        # What the agent writes (a build, a download) and the copied database can be large: on disk.
+        # Only the PostgreSQL socket stays in the default temporary directory, for a short path.
+        dirs_root = session_dirs_root()
+        playground = Path(tempfile.mkdtemp(prefix=f"odev-ai-{self.cli}-", dir=dirs_root))
+        sandbox_tmp = Path(tempfile.mkdtemp(prefix=f"odev-ai-tmp-{self.cli}-", dir=dirs_root))
         proxy_dir = Path(tempfile.mkdtemp(prefix="odev-ai-pg-"))
-        pg_data_dir = Path(tempfile.mkdtemp(prefix="odev-ai-pgdata-"))
+        pg_data_dir = Path(tempfile.mkdtemp(prefix="odev-ai-pgdata-", dir=dirs_root))
 
         # Held until the session ends: a concurrent launch reaps every `odev-ai-*` dir older
         # than a few minutes, and these are the live session's $HOME, /tmp and PG dirs.

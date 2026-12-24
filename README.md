@@ -181,6 +181,9 @@ drop them for good. Skills you installed yourself and skills coming from another
 Every agent is told where its work is kept (its working directory and added folders, not its temporary home), how to
 reach its private PostgreSQL, and how the network filter answers.
 
+On Linux the temporary home, `/tmp` and database of a run are made in `/var/tmp`, on disk, and deleted when it ends: a
+large build or database no longer fills the memory-backed `/tmp` of the machine. Set `TMPDIR` to have them elsewhere.
+
 Agents read it from `~/.agents/SANDBOX.md`, which the shared `~/.agents/AGENTS.md` imports: before each run, odev adds
 that import once, at the end of the file, and creates `SANDBOX.md` empty. On the host it stays empty; inside the sandbox
 (Linux), odev mounts the rules over it for the run, so they reach every session, a resumed one included, without showing

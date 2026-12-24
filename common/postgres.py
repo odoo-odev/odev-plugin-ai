@@ -5,6 +5,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
@@ -24,6 +25,22 @@ _ORPHAN_DIR_PREFIX = "odev-ai-"
 # Skip dirs younger than this many seconds — protects concurrent `odev ai` runs
 # from killing each other. A real launch passes this threshold within a minute.
 _ORPHAN_MIN_AGE_SECONDS = 5 * 60
+
+# Temporary files that belong on disk (FHS): /tmp is often memory-backed, small and under a per-user quota.
+_DISK_TMP = Path("/var/tmp")  # noqa: S108 - only ever used through mkdtemp, which makes private dirs
+
+
+def session_dirs_root() -> Path:
+    """Return where a run's temporary $HOME, /tmp, database cluster and database dump are made.
+
+    On Linux that is the disk: on a systemd distribution /tmp is a tmpfs half the size of the RAM,
+    shared by every run and capped by a per-user quota, which one compilation or the copy of a
+    large database is enough to fill.
+    An explicit `TMPDIR` is the user's choice and wins.
+    """
+    if sys.platform == "linux" and not os.environ.get("TMPDIR") and os.access(_DISK_TMP, os.W_OK | os.X_OK):
+        return _DISK_TMP
+    return Path(tempfile.gettempdir())
 
 
 # Bootstrap superuser of the ephemeral cluster. It is kept apart from the host
@@ -78,7 +95,7 @@ class PostgresSandbox(OdevFrameworkMixin):
         Each ephemeral cluster writes a `postmaster.pid` file into its data
         dir. If a previous run was Ctrl+C'd or otherwise terminated abnormally,
         the postgres backend may still be running and several `odev-ai-*`
-        directories may linger in `/tmp` / `$TMPDIR`. This routine kills the
+        directories may linger in `/tmp`, `/var/tmp` or `$TMPDIR`. This routine kills the
         postgres process group (when applicable) and removes the dirs. Only
         dirs older than `_ORPHAN_MIN_AGE_SECONDS` are touched to avoid racing
         with a concurrently-running `odev ai`, and dirs a live run still holds
@@ -117,7 +134,7 @@ class PostgresSandbox(OdevFrameworkMixin):
         scan_dirs: list[Path] = []
         if v := os.environ.get("TMPDIR"):
             scan_dirs.append(Path(v))
-        scan_dirs.extend([Path("/tmp"), Path(tempfile.gettempdir())])  # noqa: S108 - where odev may have made its dirs
+        scan_dirs.extend([Path("/tmp"), _DISK_TMP, Path(tempfile.gettempdir())])  # noqa: S108 - where odev may have made its dirs
         return scan_dirs
 
     @staticmethod
@@ -496,7 +513,7 @@ class PostgresSandbox(OdevFrameworkMixin):
         """Dump `database` from the host and restore it into the ephemeral cluster in parallel."""
         jobs = str(self._parallel_jobs())
         try:
-            with tempfile.TemporaryDirectory(prefix=_ORPHAN_DIR_PREFIX) as dump_root:
+            with tempfile.TemporaryDirectory(prefix=_ORPHAN_DIR_PREFIX, dir=session_dirs_root()) as dump_root:
                 dump_dir = Path(dump_root) / "dump"
                 dump = subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
                     [
