@@ -31,10 +31,11 @@ _DISK_TMP = Path("/var/tmp")  # noqa: S108 - only ever used through mkdtemp, whi
 
 
 def session_dirs_root() -> Path:
-    """Return where a run's temporary $HOME and /tmp are made.
+    """Return where a run's temporary $HOME, /tmp, database cluster and database dump are made.
 
     On Linux that is the disk: on a systemd distribution /tmp is a tmpfs half the size of the RAM,
-    shared by every run and capped by a per-user quota, which one compilation is enough to fill.
+    shared by every run and capped by a per-user quota, which one compilation or the copy of a
+    large database is enough to fill.
     An explicit `TMPDIR` is the user's choice and wins.
     """
     if sys.platform == "linux" and not os.environ.get("TMPDIR") and os.access(_DISK_TMP, os.W_OK | os.X_OK):
@@ -512,7 +513,7 @@ class PostgresSandbox(OdevFrameworkMixin):
         """Dump `database` from the host and restore it into the ephemeral cluster in parallel."""
         jobs = str(self._parallel_jobs())
         try:
-            with tempfile.TemporaryDirectory(prefix=_ORPHAN_DIR_PREFIX) as dump_root:
+            with tempfile.TemporaryDirectory(prefix=_ORPHAN_DIR_PREFIX, dir=session_dirs_root()) as dump_root:
                 dump_dir = Path(dump_root) / "dump"
                 dump = subprocess.run(  # noqa: S603 - argv of PostgreSQL binaries, no shell
                     [

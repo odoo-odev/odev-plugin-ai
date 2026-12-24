@@ -76,6 +76,19 @@ def test_session_dirs_are_on_disk_and_reaped_there(disk_tmp: Path):
     assert disk_tmp in PostgresSandbox._scan_dirs()
 
 
+def test_the_dump_of_a_copied_database_is_on_disk(disk_tmp: Path, monkeypatch: pytest.MonkeyPatch):
+    dumps: list[Path] = []
+
+    def run(argv, **_kwargs):
+        if "-f" in argv:
+            dumps.append(Path(argv[argv.index("-f") + 1]))
+        return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(postgres.subprocess, "run", run)
+    PostgresSandbox()._copy_database_parallel("demo", disk_tmp / "host", disk_tmp / "ephemeral", "alice")
+    assert [disk_tmp in dump.parents for dump in dumps] == [True]
+
+
 def test_session_dirs_follow_an_explicit_tmpdir(disk_tmp: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("TMPDIR", str(disk_tmp))
     monkeypatch.setattr(postgres.tempfile, "gettempdir", lambda: "/chosen")
