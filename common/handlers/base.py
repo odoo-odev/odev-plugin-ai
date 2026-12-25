@@ -113,6 +113,21 @@ class BaseAgentHandler:
     #: stream-json). None when the agent has no such mode.
     structured_protocol: str | None = None
 
+    #: Set by ``--remote-control``: the session can be followed and driven from another device
+    #: (a phone), through the agent's own remote control.
+    remote_control: bool = False
+
+    #: What starts the agent with its remote control on. None when the agent has none to start with.
+    remote_control_flag: str | None = None
+
+    def _with_remote_control(self, cmd: list[str]) -> list[str]:
+        """``cmd`` with the agent's remote control on, when asked: last, so that a flag taking an
+        optional name (Claude's) does not take the prompt or a path for it.
+        """
+        if self.remote_control and self.remote_control_flag and not self.structured:
+            cmd.append(self.remote_control_flag)
+        return cmd
+
     def __init__(self, cli, host_home, odev):
         self.cli = cli
         self.host_home = host_home
