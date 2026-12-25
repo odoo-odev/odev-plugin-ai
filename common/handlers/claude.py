@@ -55,6 +55,7 @@ STRUCTURED_FLAGS = (
 
 class ClaudeHandler(BaseAgentHandler):
     structured_protocol = "claude"
+    remote_control_flag = "--remote-control"
     system_prompt_flag = "--append-system-prompt"
     instructions_file = ".claude/CLAUDE.md"
     # The folders the user opened next to the main one come in through --add-dir, whose
@@ -246,7 +247,7 @@ class ClaudeHandler(BaseAgentHandler):
             cmd.extend(["--model", model])
         for path in self._guest_paths(all_candidate_paths):
             cmd.extend(["--add-dir", path])
-        return cmd
+        return self._with_remote_control(cmd)
 
     def _has_user_permission_mode(self) -> bool:
         """Whether the user's ``~/.claude/settings.json`` names a ``permissions.defaultMode``.

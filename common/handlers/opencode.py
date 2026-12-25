@@ -13,6 +13,8 @@ logger = logging.getLogger(__name__)
 
 class OpenCodeHandler(ClaudeHandler):
     structured_protocol = "acp"
+    # Not Claude's: opencode has no remote control to start with.
+    remote_control_flag = None
     resolves_latest_natively = True
     """``--continue`` resumes opencode's last session: its sessions are not where Claude keeps its own."""
     instructions_file = ".config/opencode/AGENTS.md"

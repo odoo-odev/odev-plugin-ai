@@ -186,6 +186,14 @@ class AICommandMixin:
         default=False,
     )
 
+    remote_control = args.Flag(
+        aliases=["--remote-control"],
+        description="Start the agent with its own remote control on, to follow and drive the session from "
+        "another device such as a phone (Claude and Antigravity). The agent shows how to connect once it "
+        "has started. Not with --structured nor --headless: it needs the agent's terminal interface.",
+        default=False,
+    )
+
     resume = args.String(
         aliases=["--resume"],
         description="Resume a previous AI session, by id or 'latest'. Defaults to the latest session, "
@@ -376,6 +384,12 @@ class AICommandMixin:
             if not agent.handler.structured_protocol:
                 raise self.error(f"--structured is not available with {final_cli}.")
             agent.handler.structured = True
+        if self.args.remote_control:
+            if not agent.handler.remote_control_flag:
+                raise self.error(f"--remote-control is not available with {final_cli}.")
+            if self.args.structured or self.args.headless:
+                raise self.error("--remote-control needs the agent's terminal: not with --structured nor --headless.")
+            agent.handler.remote_control = True
         self._auto_update_cli(agent, final_cli)
         return agent
 

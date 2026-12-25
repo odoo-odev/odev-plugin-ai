@@ -20,6 +20,7 @@ STRUCTURED_COMMAND = ("agy", "acp")
 
 class AgyHandler(BaseAgentHandler):
     structured_protocol = "acp"
+    remote_control_flag = "--remote-control"
     instructions_file = ".gemini/GEMINI.md"
     # `agy --continue` reads Antigravity's own conversation store, which is the only
     # thing that knows which of its conversations is resumable.
@@ -121,7 +122,7 @@ class AgyHandler(BaseAgentHandler):
             cmd.extend(["--model", model])
         for path in self._guest_paths(all_candidate_paths):
             cmd.extend(["--add-dir", path])
-        return cmd
+        return self._with_remote_control(cmd)
 
     def _structured_command(self, all_candidate_paths, yolo: bool) -> list[str]:
         """``agy acp``: no prompt, conversation nor model here, the app sends them over ACP; it also
